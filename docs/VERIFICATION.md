@@ -1,4 +1,7 @@
-# Local verification — 2026-10-11
+# Local verification
+
+The baseline below was recorded on 2026-10-11. See the
+[December follow-up](#verification-on-2026-12-11) for the updated deployment.
 
 The local Docker deployment was exercised with real PostgreSQL, S3 storage,
 Dex OIDC and ClamAV. The browser uses the same authenticated API and direct
@@ -81,3 +84,53 @@ The local profile uses loopback HTTP and five demo identities. Live volumes
 are not configured with disk encryption or KMS; recovery archives are encrypted.
 The full Firefox/Edge version matrix, 200-employee workload, monthly uptime and
 off-host disaster recovery targets remain outside these local measurements.
+
+## Verification on 2026-12-11
+
+FileFlow ran on an isolated Docker Desktop/WSL stack with PostgreSQL, MinIO,
+Dex, ClamAV and the repository's monitoring overlay. The
+[SRS checklist](FileFlow_SRS.md#додаткові-моделі--другий-етап) links all six
+model deliverables.
+
+### Regression tests
+
+The follow-up passed **36 regression tests** after the fixes. The 31 Linux
+tests exercised **all 29 documented OpenAPI operations** and covered concurrent
+OIDC refresh, search authorization, download-link expiry and the transition to
+purge. All five Chromium journeys passed.
+
+The retention policy specifies the effect confirmed by the audit. Purge
+removes the stored bytes and retains the file and version metadata in
+PostgreSQL. [Data retention policy](FileFlow_SRS/07-data-model.md#6-класифікація-та-data-retention-policy).
+
+### Metadata latency
+
+Each burst issued 50 concurrent requests through nginx, using two authenticated
+test accounts. All 200 requests succeeded and each burst met the **700 ms p95**
+target. The API used its configured 3-CPU limit and initialized its database pool
+before serving requests.
+
+| Run | Workload | p95 |
+|---|---|---:|
+| 1 | Browse after startup | 648.86 ms |
+| 2 | Browse | 549.03 ms |
+| 3 | Browse | 538.52 ms |
+| 4 | 25 browse and 25 search requests | 579.92 ms |
+
+Run `tests/metadata_load.py` to repeat a browse burst. The mixed run sent
+workspace item requests and filename searches together. These observations
+cover local request bursts. Sustained pilot load is a separate verification
+target.
+
+### Monitoring and alerting
+
+All four Prometheus scrape targets were up. Prometheus validated all 10 rules.
+The A06 regression test verified the 80% threshold, the 10-minute hold, byte
+and inode pressure on writable filesystems, and the exclusion of read-only
+and temporary filesystems. A06 stayed inactive during the live check while
+Prometheus observed 52 read-only filesystem series.
+
+Run `promtool test rules infra/monitoring/alerts.test.yml` to repeat the
+[alert regression](../infra/monitoring/alerts.test.yml). The local
+`.local/verified-*` reports contain the per-run timings, test results and API
+coverage.

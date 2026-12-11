@@ -40,7 +40,12 @@ groups:
           summary: Host resource pressure
           action: Stop concurrent builds, reduce scans or increase the host memory budget.
       - alert: A06DiskPressure
-        expr: (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"} / node_filesystem_size_bytes) > 0.8 or (1 - node_filesystem_files_free / node_filesystem_files) > 0.8
+        expr: |
+          (
+            (1 - node_filesystem_avail_bytes / node_filesystem_size_bytes) > 0.8
+            or (1 - node_filesystem_files_free / node_filesystem_files) > 0.8
+          )
+          and (node_filesystem_readonly{fstype!~"tmpfs|overlay|squashfs"} == 0)
         for: 10m
         labels: {severity: warning}
         annotations:

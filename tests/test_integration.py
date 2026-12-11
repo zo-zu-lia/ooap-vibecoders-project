@@ -113,7 +113,10 @@ def test_permissions_search_and_addressed_sharing(accounts):
         assert hidden.json()['items'] == []
     owner.request('PUT', f'/files/{fid}/permissions/{FINANCE_USER}', json={'role':'VIEWER'})
     assert finance.get(f'/files/{fid}/download-link')['versionNo'] == 1
-    assert fid in [x['id'] for x in finance.get('/search', params={'workspaceId':WORKSPACE,'q':unique})['items']]
+    shared = finance.get('/search', params={'workspaceId': WORKSPACE, 'q': unique})['items']
+    assert [(item['id'], item['myRole'], item['downloadableVersionNo']) for item in shared] == [(fid, 'VIEWER', 1)]
+    owned = owner.get('/search', params={'workspaceId': WORKSPACE, 'q': unique})['items']
+    assert [(item['id'], item['myRole'], item['downloadableVersionNo']) for item in owned] == [(fid, 'OWNER', 1)]
     assert owner.get(f'/files/{fid}/permissions')
     owner.request('DELETE', f'/files/{fid}/permissions/{FINANCE_USER}', expected=204)
     finance.get(f'/files/{fid}/download-link', expected=403)

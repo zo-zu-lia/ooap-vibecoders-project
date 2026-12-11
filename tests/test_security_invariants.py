@@ -2,6 +2,7 @@
 import json
 import subprocess
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
 import pytest
@@ -71,7 +72,12 @@ from app.db import connection
 with connection() as conn:
     conn.execute("UPDATE sessions SET identity_checked_at=now()-interval '10 minutes' WHERE id_hash=%s",('{key}',))
 ''')
-        assert api.get('/me')['id']==api.me['id'], 'Real Dex refresh must revalidate the same subject'
+        def identity(_):
+            return api.get('/me')['id']
+
+        with ThreadPoolExecutor(max_workers=8) as requests:
+            subjects = list(requests.map(identity, range(8)))
+        assert subjects == [api.me['id']] * 8, 'Concurrent requests must share a valid Dex refresh'
         database_check(f'''
 from app.db import connection
 from app.security import cipher

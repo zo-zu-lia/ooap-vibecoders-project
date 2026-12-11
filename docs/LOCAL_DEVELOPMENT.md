@@ -71,9 +71,10 @@ official MinIO source at commit
 several minutes. Go builds one package at a time with a 2 GiB memory target.
 ClamAV's first start downloads signatures and waits for the scanner to be ready.
 
+Compose gives the API 3 CPUs and the worker 1 CPU.
 The API and worker each have a 384 MiB cap; storage 512 MiB; PostgreSQL 384 MiB;
-ClamAV 2.25 GiB; Dex 128 MiB; proxy 64 MiB. Pools are bounded (API eight database
-connections, worker four). The worker processes one job at a time and streams
+ClamAV 2.25 GiB; Dex 128 MiB; proxy 64 MiB. Pools are bounded. The API opens eight database connections before serving
+requests, and the worker pool grows to four. The worker processes one job at a time and streams
 file bytes in small buffers. Browser hashing runs incrementally in a worker,
 and at most four 8 MiB parts upload concurrently.
 

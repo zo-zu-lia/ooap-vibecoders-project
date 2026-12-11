@@ -30,13 +30,13 @@ Docker Compose запускає API, worker, PostgreSQL, приватне S3-с�
 
 ## Додаткові моделі
 
-Другий етап завдання — до **10.12.2026**. Документи деталізують проєктні рішення. Поточна локальна реалізація та межі перевірених гарантій описані в [Local development guide](./docs/LOCAL_DEVELOPMENT.md); вихідні SRS-моделі збережено як проєктну специфікацію.
+Термін подання другого етапу — **17.12.2026**. Моделі пов’язані з локальним PoC і описують цільові параметри корпоративного пілота. [Критерії завдання та референс PicPick](./docs/FileFlow_SRS.md#додаткові-моделі--другий-етап) · [Локальна верифікація](./docs/VERIFICATION.md).
 
 | Документ | Зміст |
 |---|---|
 | [Data model](./docs/FileFlow_SRS/07-data-model.md) | 16 основних сутностей, ER-діаграми, класифікація й retention, consensus, batching, streaming, consistency |
 | [Resiliency model](./docs/FileFlow_SRS/08-resiliency-model.md) | CID із 5 взаємодіями, RMA workbook із 15 сценаріями відмов, recovery та fault injection |
 | [Security model](./docs/FileFlow_SRS/09-security-model.md) | 2 потоки з межами довіри, STRIDE, 10 загроз із mitigation plan |
-| [Deployment model](./docs/FileFlow_SRS/10-deployment-model.md) | Інфраструктурна діаграма однієї dev-VM, ресурси, мережа, release/rollback і backup |
+| [Deployment model](./docs/FileFlow_SRS/10-deployment-model.md) | Інфраструктурні діаграми локального Compose і цільової VM, ресурси, мережа, release/rollback і backup |
 | [Analytics model](./docs/FileFlow_SRS/11-analytics-model.md) | 12 функціональних метрик із FR-зв'язками та 2 воронки |
 | [Monitoring & alerting model](./docs/FileFlow_SRS/12-monitoring-alerting-model.md) | 15 операційних метрик, 10 alert rules, пороги, відповідальні й mitigation |

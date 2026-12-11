@@ -2,9 +2,57 @@
 
 [← До вступу та змісту](../FileFlow_SRS.md)
 
-**Призначення:** інфраструктурна діаграма, типи ресурсів, мережа, диски, конфігурація, випуск і відновлення FileFlow. Основний профіль — **одна Linux VM із Docker Compose для розробки та демонстрації**. Ресурси й процедури нижче є планом; VM, Dockerfiles, compose-файл і pipeline ще не створені.
+FileFlow має робочий локальний профіль Docker Compose. Нижче наведено його фізичну топологію та цільову топологію однієї Linux VM для корпоративного пілота. Обидві показують обчислення, мережеві межі, постійні томи та зовнішні залежності.
 
-## 1. Топологія
+## 1. Локальне розгортання
+
+```mermaid
+flowchart LR
+    B["Браузер на хості / SPA"]
+    subgraph HOST["Linux host або VM"]
+        subgraph NET["Приватна мережа Docker Compose"]
+            P["nginx reverse proxy"]
+            API["FastAPI + SPA"]
+            W["Python worker"]
+            M["Одноразова міграція"]
+            DEX["Dex OIDC"]
+            AV["ClamAV"]
+            PG[("PostgreSQL")]
+            S3[("MinIO")]
+            MON["Prometheus / Alertmanager"]
+            E["Blackbox / node-exporter"]
+        end
+        DISK[("SSD: pgdata, objects, avdata, metrics")]
+        BK["systemd / backup.py"]
+        ARC[("Зашифровані локальні recovery sets")]
+    end
+    B -->|"loopback :8080"| P
+    B -->|"loopback :9000, signed GET/PUT"| S3
+    B -.->|"loopback :9090 / :9093"| MON
+    P -->|"/dex/, TCP 5556"| DEX
+    P -->|"HTTP 8000"| API
+    API -->|"OIDC HTTP"| DEX
+    API <-->|"SQL 5432"| PG
+    M -->|"міграції 5432"| PG
+    W <-->|"jobs / results 5432"| PG
+    API <-->|"S3 API 9000"| S3
+    W <-->|"stream / delete 9000"| S3
+    W <-->|"INSTREAM 3310"| AV
+    PG --- DISK
+    S3 --- DISK
+    AV --- DISK
+    MON --- DISK
+    MON -.->|"scrape :8000/metrics"| API
+    MON -.->|"scrape"| E
+    E -.->|"probe /health/ready"| P
+    BK -->|"DB dump / S3 objects"| PG
+    BK --> S3
+    BK -->|"AES-GCM"| ARC
+```
+
+Основні сервіси визначено в [compose.yaml](../../compose.yaml). Додатковий локальний стек містить Prometheus, Alertmanager, Blackbox та node-exporter. SPA входить до образу API. nginx обслуговує web/API й Dex; прямі байти йдуть між браузером і MinIO через loopback. PostgreSQL, AV, Dex та API не мають власних опублікованих портів. [compose.monitoring.yaml](../../compose.monitoring.yaml) · [nginx.conf](../../infra/nginx.conf).
+
+## 2. Цільова топологія корпоративного пілота
 
 ```mermaid
 flowchart TB
@@ -18,6 +66,7 @@ flowchart TB
     subgraph CLOUD["Один регіон / одна зона провайдера"]
         FW["Cloud firewall: 443 public, 22 restricted"]
         subgraph VM["Linux VM: 4 vCPU, 8 GiB RAM, 160 GB SSD"]
+            SSH["Приватний доступ до Linux host"]
             P["Reverse proxy: TLS, SPA, app/storage routing"]
             subgraph APP["Compose app network"]
                 API["API / BFF container"]
@@ -29,7 +78,8 @@ flowchart TB
                 S3[("S3-compatible container")]
             end
             subgraph OPS["Compose management network"]
-                MON["Prometheus + Alertmanager + Grafana"]
+                MON["Prometheus + Alertmanager + опційний Grafana"]
+                NODE["Host exporter"]
                 BK["Scheduled backup process"]
             end
             DISK[("Persistent SSD volumes: DB, objects, metrics")]
@@ -39,7 +89,7 @@ flowchart TB
     U -->|"HTTPS 443"| FW
     DEV -->|"SSH 22: key + allowlist or VPN"| FW
     FW --> P
-    FW -->|"SSH"| VM
+    FW -->|"SSH"| SSH
     P -->|"app host /api"| API
     P -->|"storage host signed GET/PUT"| S3
     API <-->|"SQL"| PG
@@ -53,8 +103,8 @@ flowchart TB
     PG --- DISK
     S3 --- DISK
     MON --- DISK
-    MON -.->|"scrape private metrics"| API
-    MON -.->|"scrape host and DB exporters"| PG
+    MON -.->|"API metrics і агрегати DB"| API
+    MON -.->|"CPU, RAM, disk та backup age"| NODE
     EXT -->|"HTTPS probe"| FW
     MON -->|"alert notifications / heartbeat"| EXT
     BK -->|"snapshot + manifest"| PG
@@ -62,49 +112,40 @@ flowchart TB
     BK -->|"encrypted recovery set"| BACK
 ```
 
-Прямокутники — обчислювальні ресурси/процеси, циліндри — персистентні дані, вкладені області — адміністративні та мережеві межі. Суцільні стрілки — робочий трафік, пунктир — спостережуваність. HTTPS до storage проходить через reverse proxy, **але не через API/BFF**; proxy не буферизує весь файл на диску.
+Прямокутники показують процеси й вузли, циліндри — персистентні дані, вкладені області — мережеві та адміністративні межі. Суцільні лінії показують робочий трафік, пунктирні — спостережуваність. TLS edge маршрутизує `app` та `storage` за hostname, зберігає підписаний Host і передає S3-трафік потоково. Цільові мережі, корпоративний IdP, off-host backup і зовнішні сповіщення потребують налаштування середовища.
 
-Для навчальної VM object storage може працювати контейнером. Це уточнення dev-профілю [базової архітектури](./04-architecture.md), де S3 розглядався як окремий сервіс. Для корпоративного середовища доцільно винести storage за межі VM і використовувати корпоративний IdP. Локальний dev-IdP з тестовими користувачами можна додати окремим Compose profile; він не підміняє корпоративну ідентичність у production.
+## 3. Каталог ресурсів і персистентність
 
-## 2. Каталог ресурсів
+| Ресурс / тип | Локальний профіль | Цільова роль і наслідок відмови |
+|---|---|---|
+| Linux VM / compute | Один хост із Docker Engine | 4 vCPU / 8 GiB як старт. Втрата хоста зупиняє локальні контейнери. |
+| SSD / block storage | Named volumes `pgdata`, `objects`, `avdata`; опційно `metrics` | Орієнтир 160 GB; зашифрований persistent disk. Off-host копія потрібна при втраті диска. |
+| Reverse proxy / ingress | nginx, host loopback 8080 | DNS і TLS 1.2+ для app/storage. Виявлення відмови зовнішнім HTTPS probe. |
+| API, worker, migrate / compute | Спільний image, різні процеси. Міграція чекає PostgreSQL; API й worker чекають її завершення | API обслуговує SSO/ACL/метадані; worker виконує SCAN/COMPLETE/CLEANUP/PURGE. Jobs переживають restart. |
+| PostgreSQL / database | Том `pgdata`, окрема міграційна роль, API/worker з прикладною роллю | Єдиний primary; відмова блокує транзакції. Ціль — розділені service roles. |
+| MinIO / object storage | Том `objects`, приватний bucket, loopback 9000 | Приватні об’єкти та signed GET/PUT. Цільові credentials обмежені обов’язками сервісів. |
+| ClamAV / scanner | Том `avdata` для сигнатур, TCP 3310 лише всередині Compose | Недоступність залишає новий вміст у карантині. Ціль — scanner network з обмеженим egress. |
+| Dex / identity | Тестові користувачі, `.local/dex.yaml` і `.local/dex-data` | Корпоративний OIDC замінює Dex. Перевірка свіжості ідентичності керує допуском під час відмови. |
+| Monitoring / management | Опційні Prometheus, Alertmanager, node-exporter і Blackbox; TSDB у `metrics` | Зовнішній probe і receiver бачать втрату хоста. Grafana є опційною в пілоті. |
+| Backup / recovery | systemd timer і `scripts/backup.py`; зашифровані архіви в `backups/` | Off-host storage та окремо захищені ключі. Перевірка віку і restore. |
+| Git і registry / supply chain | Локальна збірка програмного образу; сторонні образи pinned у Compose | Registry із незмінними release digests; у разі відмови відкладається новий deploy. |
 
-| Ресурс / тип | Призначення | Персистентність / конфігурація | Відмова |
-|---|---|---|---|
-| Linux VM, x86-64 compute | Docker Engine, мережі й контейнери | 4 vCPU, 8 GiB RAM як старт; 16 GiB для більшого запасу | Втрата VM зупиняє всі локальні сервіси. |
-| SSD block volume | Images, DB, файлові байти, логи й метрики | Орієнтир 160 GB; named volumes не лежать у writable layer контейнера | Один диск — спільний failure domain; snapshot не замінює off-host backup. |
-| DNS + reverse proxy | TLS termination, SPA, `/api/v1`, storage endpoint | Два hostnames, сертифікати з автоматичним поновленням | Probe перевіряє HTTPS і expiry, proxy readiness перевіряє маршрути. |
-| API/BFF, один container | Метадані, ACL, OIDC, signed URLs | Stateless process, sessions у PostgreSQL | Restart відновлює процес; незавершені зовнішні операції обробляє reconciliation. |
-| Worker, один container | 2 scan-слоти, 1 purge-слот, cleanup | Jobs/leases у PostgreSQL, тимчасові файли з обмеженням | Restart не губить jobs; stale lease захищений fencing token. |
-| PostgreSQL, database container | Єдиний транзакційний контур | Named volume, міграції, окремі ролі API/worker/backup | Автоматичного failover немає; відновлення з recovery set. |
-| S3-compatible object service | Приватні байти, multipart, signed GET/PUT | Named volume, bucket policy, lifecycle незавершених uploads | Недоступні передачі байтів; метадані можуть залишатися доступними. |
-| AV service | Потокова перевірка недовірених файлів | Signatures cache, регулярне оновлення, обмежений temp disk | Нові версії залишаються PENDING_SCAN, ніколи не CLEAN за timeout. |
-| Identity provider | SSO й корпоративний каталог | Зовнішній корпоративний сервіс; dev profile із тестовим realm | Нові входи зупиняються; діє політика свіжості наявних сесій. |
-| Metrics stack | Prometheus, Alertmanager, Grafana й exporters | Private ports, metrics retention 30 днів із лімітом диска | Зовнішній heartbeat/probe виявляє втрату самої системи моніторингу. |
-| Backup destination, external storage | Recovery sets на 30 днів | Окремий обліковий запис/credentials, шифрування | Невдалий або прострочений backup викликає alert. |
-| Registry і Git | Код, образи, release manifests | Immutable tag/digest, секрети не комітяться | Вже запущені сервіси працюють, новий deploy відкладається. |
+## 4. Ресурсний бюджет
 
-## 3. Бюджет однієї dev-VM
-
-Нижче — стартовий план лімітів для 8 GiB RAM, не виміряний профіль навантаження. Контроль одночасних scan/build потрібен навіть якщо сума номінальних лімітів вкладається в RAM.
-
-| Споживач | Орієнтир RAM |
+| Контейнер | Ліміт RAM у Compose |
 |---|---:|
-| OS, Docker, proxy | 0,75 GiB |
-| API | 0,75 GiB |
-| Worker | 0,75 GiB |
-| PostgreSQL | 1,00 GiB |
-| Object storage | 0,75 GiB |
-| AV і signatures | 1,50 GiB |
-| Metrics stack | 0,75 GiB |
-| Залишок для піків / build | 1,75 GiB |
+| API, worker, migrate | 384 MiB кожен; migrate завершується перед запуском API/worker |
+| PostgreSQL | 384 MiB |
+| MinIO | 512 MiB |
+| ClamAV | 2 304 MiB |
+| Dex / nginx | 128 / 64 MiB |
+| Prometheus / Alertmanager / node-exporter / Blackbox | 256 / 64 / 64 / 48 MiB |
 
-Локальний IdP і frontend dev server зменшують цей залишок. Важкі збірки краще виконувати в CI або послідовно з обмеженням паралелізму; за OOM чи стійкого тиску пам'яті VM збільшується до 16 GiB. Навантажувальний генератор варто запускати поза тестованою VM, щоб він не спотворював результати.
+Compose обмежує API до 3 vCPU, а worker до 1 vCPU. Ліміти сталих контейнерів разом із моніторингом становлять 4 592 MiB. Решта бюджету 8 GiB потрібна OS, Docker, кешу диска і збіркам. На пілотному SSD 160 GB закладено 20 GB OS, 20 GB образи, 15 GB PostgreSQL, 60 GB об’єкти, 10 GB метрики й логи, 10 GB staging і 25 GB резерв. Локальним архівам потрібна окрема ємність відповідно до обсягу даних і кількості копій.
 
-Для диска 160 GB орієнтовно виділити: 20 GB OS/інструменти, 20 GB images/build cache, 15 GB PostgreSQL, 60 GB об'єкти, 10 GB метрики/логи, 10 GB temp/staging і 25 GB резерв. Файлові квоти просторів у dev сумарно не перевищують бюджет об'єктів. Temp space потрібен для scan, backup streaming і upload cleanup; повна локальна копія всього backup не створюється. Спостерігаємо як вільні байти, так і inode.
+Підтримку 200 працівників, 50 одночасно активних користувачів і 20 upload оцінюють за NFR-02/03. Локальний звіт містить тест 20 сесій, один burst з 50 metadata-запитів та наскрізний тест граничного файла. [Вимірювання](../VERIFICATION.md).
 
-Цього профілю очікувано достатньо для розробки й малої демонстрації. Підтримка 200 працівників, 50 активних користувачів і 20 uploads зі SRS потребує окремого вимірювання.
-
-## 4. Мережа, порти та секрети
+## 5. Мережа, порти та секрети пілота
 
 | Звідки → куди | Доступ | Правило |
 |---|---|---|
@@ -119,9 +160,9 @@ flowchart TB
 
 TLS URL storage має бути доступним браузеру: внутрішній hostname контейнера у signed URL не працює. Перевірка на іншому комп'ютері обов'язкова. API підписує конкретні method/key/part, bucket лишається приватним, адміністративна консоль storage не публікується.
 
-Секрети зберігаються у файлах поза Git із обмеженими правами та монтуються read-only через Compose secrets або надаються менеджером секретів. Compose secrets самі по собі не шифрують диск хоста. Репозиторій має містити лише `.env.example` з іменами змінних. Контейнери не отримують Docker socket, не запускаються privileged, використовують non-root user там, де образ це підтримує.
+Локальний `scripts/setup.py` створює приватну конфігурацію поза Git. Для пілота секрети передає захищений менеджер; доступ API, worker і restore обмежують їхніми обов’язками. TLS і signed S3-запит перевіряють із браузера за публічним storage hostname. [Локальна процедура](../LOCAL_DEVELOPMENT.md).
 
-## 5. Шлях від коду до release
+## 6. Шлях від коду до release
 
 1. У feature branch виконати unit/integration тести, API contract check, перевірку залежностей і secret scan.
 2. Зібрати API/worker із одного commit, SPA — з того самого release; опублікувати образи за digest. Не використовувати mutable `latest` як ідентифікатор релізу.
@@ -133,16 +174,17 @@ TLS URL storage має бути доступним браузеру: внутр�
 
 У dev-VM припустиме коротке maintenance window. Тут не обіцяється zero-downtime deployment. Перевірки NFR та RMA виконуються після змін, які впливають на відповідні гарантії.
 
-## 6. Персистентність, backup і відновлення
+## 7. Backup і відновлення
 
-- Restart/recreate контейнера не видаляє named volumes. Команди на кшталт `down -v` не є штатним способом оновлення середовища з даними.
-- Добовий recovery set містить DB snapshot, manifest і копії всіх referenced objects, конфігурацію та потрібні ключі через окремий захищений канал. Не копіювати «живу» PG data directory без узгодженого механізму backup.
-- Backup завершений тільки коли скопійовано й перевірено всі частини. Якщо копіювання починається раз на 24 год і триває довго, сам розклад ще не гарантує RPO ≤24 год: контролюється вік останньої відновлюваної точки, а частота збільшується за потреби.
-- Щомісяця відновлювати на чистому середовищі, звіряти checksum вибірки та наявність **усіх** об'єктів із manifest, повторно застосовувати журнал purge/revoke, анулювати старі сесії.
-- RPO ≤24 год і RTO ≤8 год беруться з SRS; процедура та бюджет часу — у [resiliency model](./08-resiliency-model.md).
+Скрипт локального backup зупиняє API й worker на час узгодженого знімка, створює PostgreSQL dump та AES-GCM архів усіх об’єктів із checksum manifest. systemd timer планує запуск кожні 12 год, retention архівів 30 діб. Успішне створення й перевірка оновлюють показник віку точки відновлення. [Backup script](../../scripts/backup.py) · [Backup timer](../../scripts/install-backup-timer.py).
 
-## 7. Відповідність завданню та межі
+Для хостової аварії recovery sets, `.env` і конфігурацію IdP зберігають у захищених місцях поза VM, ключ архіву — окремо. Ізольований restore перевіряє всі об’єкти, checksum, DB references та анулювання сесій. Перед promotion звіряють події purge/revoke після snapshot. Цілі — RPO ≤24 год і RTO ≤8 год. [Процедура відновлення](./08-resiliency-model.md#5-disaster-recovery-і-межі-slo).
 
-Діаграма показує compute, network boundaries, firewall, DNS/TLS, persistent storage, зовнішні залежності, backup і monitoring з поясненнями типів ресурсів. Наведений в умові [приклад Gliffy](https://www.gliffy.com/sites/default/files/image/2021-08/image-hub-cloud-architecture-aws.jpg) повернув HTTP 404 під час підготовки; його графіку не копійовано. Побудовано власну інфраструктурну модель FileFlow без прив'язки до AWS.
+## 8. Перевірка розгортання
 
-За переходу до production першими кандидатами на винесення є object storage, PostgreSQL і незалежний monitoring. Це окремий етап, а не обов'язкова умова навчального MVP. [Security model](./09-security-model.md) описує доступ і загрози, [monitoring model](./12-monitoring-alerting-model.md) — контроль ресурсів та сповіщення.
+1. Перевірити дозволені зовнішні порти, правильний TLS і доступність signed PUT/GET з іншого хоста.
+2. Виконати smoke flow із §6 та звірити приватність MinIO, PostgreSQL і `/metrics`.
+3. Перевірити відновлення після перезапуску API/worker зі збереженням томів і після втрати VM з off-host recovery set.
+4. Зафіксувати build SHA, середовище та спостереження. Локальний прогін і межі перевірених NFR наведено в [звіті](../VERIFICATION.md).
+
+Оригінальне JPG-посилання з умови повертає HTTP 404. Для структури діаграми використано мережеві межі, типи ресурсів і зовнішні залежності з [deployment PicPick](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/10-deployment) і [прикладах діаграм Gliffy](https://www.gliffy.com/blog/aws-architecture-diagram-examples).
