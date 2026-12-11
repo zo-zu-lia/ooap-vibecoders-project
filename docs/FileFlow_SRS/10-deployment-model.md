@@ -187,4 +187,4 @@ TLS URL storage має бути доступним браузеру: внутр�
 3. Перевірити відновлення після перезапуску API/worker зі збереженням томів і після втрати VM з off-host recovery set.
 4. Зафіксувати build SHA, середовище та спостереження. Локальний прогін і межі перевірених NFR наведено в [звіті](../VERIFICATION.md).
 
-Оригінальне JPG-посилання з умови повертає HTTP 404. Для структури діаграми використано мережеві межі, типи ресурсів і зовнішні залежності з [deployment PicPick](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/10-deployment) і [прикладах діаграм Gliffy](https://www.gliffy.com/blog/aws-architecture-diagram-examples).
+Оригінальне JPG-посилання з умови повертає HTTP 404. Для структури діаграми використано мережеві межі, типи ресурсів і зовнішні залежності із [прикладів діаграм Gliffy](https://www.gliffy.com/blog/aws-architecture-diagram-examples).

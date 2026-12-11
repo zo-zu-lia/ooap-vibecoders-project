@@ -29,15 +29,6 @@
 
 Моделі спираються на код і конфігурацію локального PoC. Результати локальних перевірок наведено в [звіті](./VERIFICATION.md), включно з [повторною перевіркою 11.12.2026](./VERIFICATION.md#verification-on-2026-12-11). Для корпоративного пілота кожний документ позначає проєктні контролі, які потребують окремого впровадження.
 
-### Референс PicPick
-
-- Словник сутностей, класи зберігання та життєвий цикл. [PicPick Data model](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/07-data-model).
-- Ідентифікатори взаємодій і простежуваність між CID, режимами відмов та відновленням. [PicPick Resiliency](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/08-resiliency).
-- Потоки з межами довіри та пріоритетний реєстр загроз. [PicPick Security](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/09-security).
-- Обчислення, мережеві межі й зовнішні залежності на схемі інфраструктури. [PicPick Deployment](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/10-deployment).
-- Формули, виміри, джерела, зв’язок із вимогами та вкладені кроки воронок. [PicPick Analytics](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/11-analytics).
-- Ресурси, способи збору, допустимі межі й дії в разі алерту. [PicPick Monitoring](https://github.com/alonasaienko/picpick/tree/d472fd7c22501cb60a0e76b1fe13528357ff11dc/docs/12-monitoring).
-
 ## 1. Вступ
 
 ### 1.1. Призначення документа
