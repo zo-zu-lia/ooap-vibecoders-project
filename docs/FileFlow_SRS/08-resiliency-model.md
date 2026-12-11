@@ -29,6 +29,7 @@ flowchart LR
     P["Worker: PURGE / CLEANUP"]
     B -->|"I1: login / callback"| A
     A <-->|"I1: code exchange / identity"| I
+    A -->|"I1: session commit"| D
     B <-->|"I2: signed multipart PUT"| S
     B -->|"I3: complete / mutation"| A
     A <-->|"I3: TX, CAS, quota"| D

@@ -2,13 +2,16 @@
 import json
 import subprocess
 import textwrap
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from conftest import ROOT
 
-pytestmark=pytest.mark.integration
 WORKSPACE='00000000-0000-4000-8000-000000000010'
 FINANCE='00000000-0000-4000-8000-000000000020'
 
@@ -19,6 +22,7 @@ def remote_python(source):
                           text=True,capture_output=True,timeout=30)
 
 
+@pytest.mark.integration
 def test_analytics_access_and_incomplete_observation_windows(accounts):
     owner,viewer,admin=(accounts[r] for r in ('owner','viewer','security'))
     viewer.get('/analytics',params={'workspaceId':WORKSPACE},expected=403)
@@ -33,6 +37,7 @@ def test_analytics_access_and_incomplete_observation_windows(accounts):
     assert all(m['value'] is None or isinstance(m['value'],(int,float)) for m in summary['metrics'])
 
 
+@pytest.mark.integration
 def test_mature_synthetic_cohorts_and_replay_deduplication(accounts):
     # Entire fixture rolls back. No fictional storage bytes are published.
     source='''
@@ -44,18 +49,24 @@ from app.analytics import record_event,summarize
 from app.security import audit
 owner=UUID('00000000-0000-4000-8000-000000000001')
 recipient=UUID('00000000-0000-4000-8000-000000000005')
-started=datetime.now(timezone.utc)-timedelta(days=3)
+observed_at=datetime.now(timezone.utc)
+started=observed_at-timedelta(days=3)
+recent=observed_at-timedelta(hours=1)
 with connection() as conn:
     wid,folder,file=uuid4(),uuid4(),uuid4()
     conn.execute('INSERT INTO workspaces(id,name,quota_bytes) VALUES (%s,%s,100000)',(wid,'analytics fixture'))
     conn.execute("INSERT INTO folders(id,workspace_id,name,normalized_name) VALUES (%s,%s,'','')",(folder,wid))
     conn.execute("INSERT INTO files(id,workspace_id,folder_id,name,normalized_name,created_by,latest_version_no) VALUES (%s,%s,%s,'fixture','fixture',%s,8)",(file,wid,folder,owner))
-    for index in range(10):
+    for index in range(11):
         upload,object=uuid4(),uuid4()
+        created_at=recent if index==10 else started
+        state='READY' if index<6 else 'PROCESSING' if index<8 else 'EXPIRED'
+        if index==10:
+            state='INITIATED'
         conn.execute("""INSERT INTO upload_sessions(id,workspace_id,folder_id,file_id,actor_id,name,normalized_name,object_key,size_bytes,sha256,
             content_type,part_size_bytes,part_count,state,created_at,expires_at,version_no)
             VALUES (%s,%s,%s,%s,%s,'fixture','fixture',%s,1,%s,'text/plain',8388608,1,%s,%s,%s,%s)""",
-            (upload,wid,folder,file,owner,str(upload),'a'*64,'READY' if index<6 else 'PROCESSING' if index<8 else 'EXPIRED',started,started+timedelta(days=1),index+1 if index<8 else None))
+            (upload,wid,folder,file,owner,str(upload),'a'*64,state,created_at,created_at+timedelta(days=1),index+1 if index<8 else None))
         if index<8:
             conn.execute('INSERT INTO storage_objects(id,workspace_id,object_key,size_bytes,sha256) VALUES (%s,%s,%s,1,%s)',(object,wid,str(upload),'a'*64))
             conn.execute('INSERT INTO file_versions(file_id,version_no,object_id,scan_status,created_by,created_at,upload_id) VALUES (%s,%s,%s,%s,%s,%s,%s)',
@@ -67,17 +78,18 @@ with connection() as conn:
             for retry in range(10):
                 record_event(conn,event_name='download.link_issued',actor_id=owner,workspace_id=wid,resource_id=file,
                     version_no=index+1,operation_id='fixture-download-'+str(index),occurred_at=started+timedelta(minutes=4))
-    for index in range(5):
+    for index in range(6):
         link=uuid4()
+        created_at=recent if index==5 else started
         conn.execute('INSERT INTO share_links(id,file_id,recipient_user_id,created_by,secret_hash,created_at,expires_at,revoked_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
-            (link,file,recipient,owner,str(uuid4()),started,started+timedelta(hours=24),started+timedelta(hours=2) if index==4 else None))
-        if index<4:
+            (link,file,recipient,owner,str(uuid4()),created_at,created_at+timedelta(hours=24),started+timedelta(hours=2) if index==4 else None))
+        if 0<index<4:
             record_event(conn,event_name='share.resolve_attempted',actor_id=recipient,workspace_id=wid,resource_id=link,
                 operation_id=uuid4(),occurred_at=started+timedelta(hours=1))
-        if index<3:
+        if index<3 or index==5:
             record_event(conn,event_name='share.resolve_succeeded',actor_id=recipient,workspace_id=wid,resource_id=link,
-                operation_id=uuid4(),occurred_at=started+timedelta(hours=1))
-    result=summarize(conn,started-timedelta(minutes=1),started+timedelta(days=1),wid)
+                operation_id=uuid4(),occurred_at=created_at+timedelta(minutes=30))
+    result=summarize(conn,started-timedelta(minutes=1),observed_at,wid)
     result['downloadObservations']=conn.execute("SELECT count(*) AS n FROM analytics_events WHERE workspace_id=%s AND event_name='download.link_issued'",(wid,)).fetchone()['n']
     conn.rollback()
 print(json.dumps(result))
@@ -89,11 +101,53 @@ print(json.dumps(result))
     assert metrics['B03']['value']==80
     assert metrics['B04']['value']==60
     assert metrics['B09']['value']==60
-    assert result['funnels']['upload']==dict(initiated=10,committed=8,ready=6,linkIssued=3,mature=10,provisional=0)
-    assert result['funnels']['sharing']==dict(created=5,attempted=4,resolved=3,mature=5,provisional=0)
+    assert result['funnels']['upload']==dict(
+        initiated=11,committed=8,ready=6,linkIssued=3,mature=10,provisional=1,
+        matureSteps=dict(initiated=10,committed=8,ready=6,linkIssued=3),
+    )
+    assert result['funnels']['sharing']==dict(
+        created=6,attempted=5,resolved=4,mature=5,provisional=1,
+        matureSteps=dict(created=5,attempted=4,resolved=3),
+    )
     assert result['downloadObservations']==3,'Ten replays must count as one issuance event'
 
 
+def test_share_resolution_events_use_the_expiry_check_time(monkeypatch):
+    from app import analytics, core, uploads
+
+    checked_at=datetime.now(timezone.utc)
+    workspace_id,share_id,file_id,recipient_id,request_id=(uuid4() for _ in range(5))
+    actor=SimpleNamespace(id=recipient_id)
+    request=SimpleNamespace(state=SimpleNamespace(request_id=request_id,actor_id=recipient_id),path_params={},scope={})
+    conn=Mock()
+    conn.execute.return_value.fetchone.side_effect=[
+        dict(workspace_id=workspace_id),
+        dict(id=share_id,file_id=file_id,recipient_user_id=recipient_id,
+             revoked_at=None,expires_at=checked_at+timedelta(milliseconds=1)),
+        dict(id=file_id,name='fixture',workspace_id=workspace_id),
+    ]
+    monkeypatch.setattr(core,'connection',lambda: nullcontext(conn))
+    monkeypatch.setattr(core,'lock_workspace',Mock())
+    monkeypatch.setattr(core,'now',lambda: checked_at)
+    monkeypatch.setattr(core,'audit',Mock())
+    monkeypatch.setattr(uploads,'download_for_file',Mock(return_value={}))
+    record=Mock()
+    enqueue=Mock()
+    monkeypatch.setattr(analytics,'record_event',record)
+    monkeypatch.setattr(analytics,'enqueue_event',enqueue)
+
+    core.resolve_share(core.ResolveInput(token='share-token-fixture-value'),request,actor)
+    analytics.observe_request(request,200)
+
+    assert record.call_args.kwargs['event_name']=='share.resolve_succeeded'
+    assert record.call_args.kwargs['occurred_at']==checked_at
+    enqueue.assert_called_once_with(
+        actor_id=recipient_id,event_name='share.resolve_attempted',workspace_id=workspace_id,
+        resource_id=share_id,operation_id=request_id,occurred_at=checked_at,result='SUCCESS',reason_code=None,
+    )
+
+
+@pytest.mark.integration
 def test_operational_metrics_keep_labels_bounded(accounts):
     accounts['owner'].get(f'/workspaces/{WORKSPACE}/items')
     result=remote_python("import urllib.request; print(urllib.request.urlopen('http://localhost:8000/metrics').read().decode())")

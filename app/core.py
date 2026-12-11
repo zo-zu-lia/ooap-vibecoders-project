@@ -369,8 +369,12 @@ def resolve_share(body: ResolveInput,request: Request,actor: Actor=Depends(get_a
         share=conn.execute('SELECT * FROM share_links WHERE secret_hash=%s FOR SHARE',(digest(body.token),)).fetchone()
         if share['recipient_user_id']!=actor.id:
             raise Problem(403,'ACCESS_DENIED','This link is assigned to another corporate recipient.')
-        request.state.analytics_attempt=dict(event_name='share.resolve_attempted',workspace_id=loc['workspace_id'],resource_id=share['id'],operation_id=request.state.request_id)
-        if share['revoked_at'] or share['expires_at']<=now():
+        checked_at=now()
+        request.state.analytics_attempt=dict(
+            event_name='share.resolve_attempted',workspace_id=loc['workspace_id'],
+            resource_id=share['id'],operation_id=request.state.request_id,occurred_at=checked_at,
+        )
+        if share['revoked_at'] or share['expires_at']<=checked_at:
             raise Problem(404,'NOT_FOUND','Share link has expired or been revoked.')
         row=conn.execute("SELECT * FROM files WHERE id=%s AND purge_state='ACTIVE' FOR SHARE",(share['file_id'],)).fetchone()
         if not row:
@@ -378,7 +382,9 @@ def resolve_share(body: ResolveInput,request: Request,actor: Actor=Depends(get_a
         download=download_for_file(conn,row,actor,request.state.request_id)
         audit(conn,actor.id,'SHARE_RESOLVED',row['id'],request.state.request_id,workspace_id=row['workspace_id'])
         from .analytics import record_event
-        record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,workspace_id=row['workspace_id'],resource_id=share['id'],operation_id=request.state.request_id)
+        record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,
+                     workspace_id=row['workspace_id'],resource_id=share['id'],
+                     operation_id=request.state.request_id,occurred_at=checked_at)
         return dict(fileId=row['id'],fileName=row['name'],download=download)
 
 
