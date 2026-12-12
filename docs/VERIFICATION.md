@@ -27,7 +27,7 @@ availability; the capacity test expires and cleans only its own sessions.
 
 The final API suite passed in 15.18 seconds. Its coverage artifact contains all
 29 operations from `FileFlow_OpenAPI.yaml`, with none missing. Search isolation
-checks allow existing grants to other demo files while asserting that the new,
+checks allow existing grants to other test files while asserting that the new,
 unshared file remains invisible.
 
 ## File-size and memory boundary
@@ -80,7 +80,7 @@ Generated evidence on this machine includes:
 - `.local/metadata-load.json`, `.local/backup-status.json`, `.local/restore-drill.json`
 - `.local/browser-desktop.png`, `.local/browser-mobile.png`, `.local/secret-check.json`
 
-The local profile uses loopback HTTP and five demo identities. Live volumes
+The local profile uses loopback HTTP and five test identities. Live volumes
 are not configured with disk encryption or KMS; recovery archives are encrypted.
 The full Firefox/Edge version matrix, 200-employee workload, monthly uptime and
 off-host disaster recovery targets remain outside these local measurements.
@@ -119,7 +119,7 @@ before serving requests.
 
 Run `tests/metadata_load.py` to repeat a browse burst. The mixed run sent
 workspace item requests and filename searches together. These observations
-cover local request bursts. Sustained pilot load is a separate verification
+cover local request bursts. Sustained workload is a separate verification
 target.
 
 ### Monitoring and alerting
@@ -138,7 +138,7 @@ coverage.
 ## Verification on 2026-12-12
 
 An isolated Compose deployment started with an empty PostgreSQL volume, new
-demo credentials and the monitoring overlay. The application image was rebuilt
+test credentials and the monitoring overlay. The application image was rebuilt
 and the existing local MinIO image reused. Migration exited with code 0.
 
 All **46 tests** passed across two runs. The worker fault suite ran separately
@@ -150,7 +150,7 @@ including all five Chromium journeys and the 29 operations documented at the tim
   This correction applies to new events. Historical events were not rewritten.
 - PostgreSQL rejected UPDATE, DELETE and TRUNCATE on the audit log under the
   application role. Each operation was tested inside a rollback-only transaction.
-- With 118 of 120 requests consumed in the demo owner's minute window, the
+- With 118 of 120 requests consumed in the test owner's minute window, the
   browser suite waited for a fresh window. Both affected journeys passed.
 - All ten Task 3 diagrams rendered in Chromium. Prometheus accepted all ten
   rules. Synthetic inputs exercised their firing conditions.

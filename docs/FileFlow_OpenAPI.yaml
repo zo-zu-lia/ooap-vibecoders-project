@@ -1,10 +1,11 @@
-# OpenAPI 3.0.3 contract — FileFlow (MVP)
+# OpenAPI 3.0.3 contract — FileFlow
 # Implemented REST contract; local profile differences are documented in LOCAL_DEVELOPMENT.md.
 openapi: 3.0.3
 info:
   title: FileFlow — внутрішній корпоративний файловий сервіс
   version: 1.1.0
-  description: Контракт REST API для MVP однієї компанії. Доступ тільки через корпоративну BFF-сесію.
+  description: REST API FileFlow для роботи з файлами, версіями, правами доступу й аналітикою в межах однієї компанії.
+    Для доступу потрібна корпоративна BFF-сесія.
     Вміст файлів передається безпосередньо до приватного S3-сумісного сховища за короткоживучими підписаними URL.
     Усі URL, домени й ідентифікатори в прикладах вигадані.
     Локальний ClamAV обмежує файл до 2147483645 байтів (2 GiB мінус 3 байти).

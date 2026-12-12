@@ -27,7 +27,7 @@ password. The local identity provider has these accounts:
 
 Passwords, OIDC client credentials, application encryption keys, and database
 credentials are generated locally and excluded from Git. Re-running setup
-preserves them. Demo memberships are seeded once; restarting does not restore
+preserves them. FileFlow seeds test memberships once. Restarting does not restore
 revoked grants. Dex uses real Authorization Code + PKCE; there is no application
 login bypass or password endpoint.
 
@@ -41,7 +41,7 @@ ssh -L 8080:127.0.0.1:8080 -L 9000:127.0.0.1:9000 user@your-development-host
 This local profile deliberately uses loopback HTTP and an HttpOnly,
 SameSite=Lax session cookie. A non-loopback deployment needs HTTPS for the app,
 IdP and storage, `COOKIE_SECURE=true`, consistent public origins, and a real
-corporate IdP. Do not expose the local demo credentials or HTTP ports publicly.
+corporate IdP. Do not expose the local test credentials or HTTP ports publicly.
 
 Live database and object volumes use the host filesystem without application
 managed disk encryption or MinIO KMS. Recovery archives are encrypted separately.
@@ -213,18 +213,18 @@ dependencies and the worker's most recent successful database heartbeat.
 ```
 
 Tests use real OIDC, PostgreSQL, S3 and ClamAV. Browser tests cover desktop and
-mobile flows. They check the shared demo accounts' request counts through
+mobile flows. They check the shared test accounts' request counts through
 Compose before starting Chromium. If any account has used at least a third of
 its minute limit, the suite waits for the next server minute. The app's rate
 limiter remains enabled. Worker fault tests temporarily stop the worker and
 restart it during fixture teardown. Run them when no one is using the local
-demo. Test files and audit entries are synthetic.
+instance. Test files and audit entries are synthetic.
 
 The test helpers validate responses against `docs/FileFlow_OpenAPI.yaml` and
 record exercised operations in `.local/api-coverage.json`. Screenshots, backup
 reports and local measurement results are kept in `.local` or `test-results`,
 outside Git. The SRS availability, disaster recovery and full-capacity figures
-are targets, not production guarantees proven by this local demonstration.
+are targets that require separate verification in the intended environment.
 
 The maximum-size check streams real bytes through storage, checksum verification,
 ClamAV and download, then removes its own fixture. It needs several minutes and
