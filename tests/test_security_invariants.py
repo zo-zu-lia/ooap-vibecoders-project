@@ -1,26 +1,15 @@
 """Security invariants checked against the running Docker deployment and real OIDC."""
-import json
-import subprocess
-import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
 import pytest
 
-from conftest import API, ORIGIN, ROOT
+from conftest import API, database_check
 
 pytestmark = pytest.mark.integration
 WORKSPACE = '00000000-0000-4000-8000-000000000010'
 EDITOR = '00000000-0000-4000-8000-000000000002'
 FINANCE = '00000000-0000-4000-8000-000000000005'
-
-
-def database_check(source):
-    """Run bounded checks inside the private service network; never publish PostgreSQL."""
-    source = 'from app.db import close_pool\ntry:\n' + textwrap.indent(source, '    ') + '\nfinally:\n    close_pool()\n'
-    result = subprocess.run([str(ROOT/'scripts/compose.sh'),'exec','-T','api','python','-c',source],
-                            check=True,text=True,capture_output=True,timeout=30)
-    return json.loads(result.stdout.strip()) if result.stdout.strip() else None
 
 
 def test_demo_seed_does_not_restore_removed_membership(accounts):
@@ -38,7 +27,7 @@ print(json.dumps({{'regranted':bool(remains)}}))
     assert result['regranted'] is False
 
 
-def test_audit_cannot_be_updated_or_deleted(accounts):
+def test_audit_cannot_be_updated_deleted_or_truncated(accounts):
     result=database_check('''
 import json
 import psycopg
@@ -47,16 +36,20 @@ blocked=[]
 with connection() as conn:
     row=conn.execute('SELECT id FROM audit_events LIMIT 1').fetchone()
     assert row
-    for operation in ['UPDATE audit_events SET result=result WHERE id=%s','DELETE FROM audit_events WHERE id=%s']:
+    for operation, params in [
+        ('UPDATE audit_events SET result=result WHERE id=%s', (row['id'],)),
+        ('DELETE FROM audit_events WHERE id=%s', (row['id'],)),
+        ('TRUNCATE TABLE audit_events', None),
+    ]:
         try:
-            with conn.transaction():
-                conn.execute(operation,(row['id'],))
+            with conn.transaction(force_rollback=True):
+                conn.execute(operation, params)
         except (psycopg.errors.RaiseException,psycopg.errors.InsufficientPrivilege):
-            blocked.append(True)
+            blocked.append(operation.split()[0])
     conn.rollback()
 print(json.dumps({'blocked':blocked}))
 ''')
-    assert result['blocked']==[True,True]
+    assert result['blocked']==['UPDATE','DELETE','TRUNCATE']
 
 
 def test_oidc_refresh_and_identity_failure_are_fail_closed(accounts):

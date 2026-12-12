@@ -213,9 +213,12 @@ dependencies and the worker's most recent successful database heartbeat.
 ```
 
 Tests use real OIDC, PostgreSQL, S3 and ClamAV. Browser tests cover desktop and
-mobile flows. Worker fault tests temporarily stop the worker and restore it in
-fixture teardown; run them when no one is using the local demo. Test files and
-audit entries are synthetic. The app's actual rate limiter remains enabled.
+mobile flows. They check the shared demo accounts' request counts through
+Compose before starting Chromium. If any account has used at least a third of
+its minute limit, the suite waits for the next server minute. The app's rate
+limiter remains enabled. Worker fault tests temporarily stop the worker and
+restart it during fixture teardown. Run them when no one is using the local
+demo. Test files and audit entries are synthetic.
 
 The test helpers validate responses against `docs/FileFlow_OpenAPI.yaml` and
 record exercised operations in `.local/api-coverage.json`. Screenshots, backup

@@ -5,18 +5,35 @@ No browser session, API response, checksum, or storage upload is mocked.
 """
 import json
 from pathlib import Path
+import time
 from uuid import uuid4
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from conftest import ORIGIN, ROOT
+from conftest import ORIGIN, ROOT, database_check
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope='module')
 def browser():
+    # API and browser tests share demo accounts. Start with enough room for
+    # the whole journey, including actions that cannot safely be retried.
+    wait_seconds = database_check("""
+from app.config import settings
+from app.db import connection
+with connection() as conn:
+    row = conn.execute('''SELECT extract(epoch FROM date_trunc('minute', now()) + interval '1 minute' - now()) AS seconds
+        FROM rate_limits r JOIN users u ON u.id::text = r.bucket
+        WHERE u.email = ANY(%s) AND r.hits >= %s
+          AND r.window_start = date_trunc('minute', now()) LIMIT 1''',
+        ([role + '@fileflow.local' for role in ('owner','viewer','security','finance')],
+         settings.rate_limit // 3)).fetchone()
+    print(row['seconds'] if row else 0)
+""")
+    if wait_seconds:
+        time.sleep(wait_seconds)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=['--disable-dev-shm-usage'])
         yield browser

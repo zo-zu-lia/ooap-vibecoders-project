@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import textwrap
 from pathlib import Path
 import time
 import re
@@ -16,6 +18,14 @@ import jsonschema
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = os.getenv('FILEFLOW_TEST_ORIGIN', 'http://localhost:8080')
+
+
+def database_check(source):
+    """Run bounded checks inside the private service network; never publish PostgreSQL."""
+    source = 'from app.db import close_pool\ntry:\n' + textwrap.indent(source, '    ') + '\nfinally:\n    close_pool()\n'
+    result = subprocess.run([str(ROOT/'scripts/compose.sh'),'exec','-T','api','python','-c',source],
+                            check=True,text=True,capture_output=True,timeout=30)
+    return json.loads(result.stdout.strip()) if result.stdout.strip() else None
 
 
 def json_schema(value):

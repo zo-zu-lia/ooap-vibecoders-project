@@ -28,8 +28,7 @@ from test_worker_integration import db
 
 class MemorySampler:
     def __init__(self):
-        check = subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.command = (["docker"] if check.returncode == 0 else ["sudo", "-n", "docker"])
+        self.command = [str(ROOT / "scripts/compose.sh"), "stats", "--no-stream", "--format", "{{json .}}"]
         self.stop = threading.Event()
         self.peak = {}
         self.samples = 0
@@ -46,26 +45,25 @@ class MemorySampler:
     def run(self):
         while not self.stop.is_set():
             try:
-                result = subprocess.run(self.command + ["stats", "--no-stream", "--format", "{{json .}}"],
-                                        capture_output=True, text=True, timeout=15)
+                result = subprocess.run(self.command, check=True, capture_output=True, text=True, timeout=15)
                 total = 0
                 for line in result.stdout.splitlines():
                     sample = json.loads(line)
                     name = sample["Name"]
-                    if name.startswith("fileflow-"):
-                        used = self.bytes(sample["MemUsage"].split(" / ")[0])
-                        self.peak[name] = max(self.peak.get(name, 0), used)
-                        total += used
+                    used = self.bytes(sample["MemUsage"].split(" / ")[0])
+                    self.peak[name] = max(self.peak.get(name, 0), used)
+                    total += used
                 self.peak_total = max(self.peak_total, total)
-                self.samples += 1
-            except (ValueError, KeyError, subprocess.TimeoutExpired):
+                if total:
+                    self.samples += 1
+            except (ValueError, KeyError, subprocess.SubprocessError):
                 pass
             self.stop.wait(2)
 
     def finish(self):
         self.stop.set()
         self.thread.join(timeout=20)
-        return {"samples": self.samples, "peak_container_bytes": self.peak, "peak_total_container_bytes": self.peak_total}
+        return {"samples": self.samples, "peak_container_bytes": self.peak, "peak_total_container_bytes": self.peak_total or None}
 
 
 def request(api, method, path, *, expected=200, body=None):

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from conftest import ROOT
+from conftest import ROOT, database_check
 
 WORKSPACE='00000000-0000-4000-8000-000000000010'
 FINANCE='00000000-0000-4000-8000-000000000020'
@@ -35,6 +35,45 @@ def test_analytics_access_and_incomplete_observation_windows(accounts):
     assert summary['period']['timezone']=='Europe/Kyiv'
     assert set(summary['funnels'])=={'upload','sharing'}
     assert all(m['value'] is None or isinstance(m['value'],(int,float)) for m in summary['metrics'])
+
+
+@pytest.mark.integration
+def test_upload_and_share_activity_use_source_workspace(accounts):
+    owner, recipient = accounts['owner'], accounts['finance']
+    file_id = owner.upload()['fileId']
+    share = owner.post(f'/files/{file_id}/share-links', expected=201,
+                       json={'recipientUserId':recipient.me['id'], 'expiresInHours':1})
+    try:
+        recipient.post('/share-links/resolve', json={'token':share['url'].split('#share=',1)[1]})
+        counts = database_check(f"""
+import json, time
+from app.analytics import summarize
+from app.db import connection
+with connection(autocommit=True) as conn:
+    # Isolate the upload from share creation. Both actions use the same owner,
+    # so a single distinct-actor count would hide a missing upload event.
+    times = conn.execute('''SELECT u.created_at AS started, s.created_at AS shared,
+        a.created_at AS resolved FROM upload_sessions u
+        JOIN share_links s ON s.file_id=u.file_id
+        JOIN audit_events a ON a.target_id=u.file_id AND a.action='SHARE_RESOLVED'
+        WHERE s.id=%s''', ('{share['id']}',)).fetchone()
+    deadline = time.monotonic() + 5
+    while True:
+        end = conn.execute('SELECT now() AS t').fetchone()['t']
+        def active(start, stop, scope):
+            return summarize(conn,start,stop,scope)['metrics'][0]['value']
+        counts = [active(times['started'],times['shared'],'{WORKSPACE}'),
+                  active(times['resolved'],end,'{WORKSPACE}'),
+                  active(times['started'],end,'{FINANCE}')]
+        if counts == [1,1,0] or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    print(json.dumps(counts))
+""")
+        assert counts == [1, 1, 0]
+    finally:
+        owner.request('DELETE', f'/share-links/{share["id"]}', expected=204)
+        owner.request('DELETE', f'/files/{file_id}', expected=204)
 
 
 @pytest.mark.integration

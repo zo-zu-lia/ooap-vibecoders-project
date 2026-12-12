@@ -141,6 +141,7 @@ def _initiate(actor, request, body, key, folder_id=None, file_id=None):
             if prior["init_hash"] != fingerprint:
                 raise Problem(409, "IDEMPOTENCY_KEY_REUSED", "This key was used for another upload request.")
             upload = _upload_access(conn, actor, prior["id"], lock=True)
+            request.state.analytics_workspace = upload["workspace_id"]
             cached = idempotency_get(conn, actor.id, operation, key, request_body)
             if cached:
                 return cached
@@ -189,6 +190,7 @@ def _initiate(actor, request, body, key, folder_id=None, file_id=None):
             conn.execute("UPDATE workspaces SET reserved_bytes=reserved_bytes+%s WHERE id=%s", (body.sizeBytes, workspace_id))
             audit(conn, actor.id, "UPLOAD_INITIATED", upload_id, request.state.request_id,
                   workspace_id=workspace_id, effect_key=f"upload-init:{upload_id}")
+            request.state.analytics_workspace = workspace_id
     if upload["state"] != "INITIATING":
         return session_json(upload)
     try:

@@ -380,6 +380,7 @@ def resolve_share(body: ResolveInput,request: Request,actor: Actor=Depends(get_a
         if not row:
             raise Problem(404,'NOT_FOUND','Shared file is no longer available.')
         download=download_for_file(conn,row,actor,request.state.request_id)
+        request.state.analytics_workspace=row['workspace_id']
         audit(conn,actor.id,'SHARE_RESOLVED',row['id'],request.state.request_id,workspace_id=row['workspace_id'])
         from .analytics import record_event
         record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,
