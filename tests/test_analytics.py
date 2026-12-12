@@ -28,6 +28,16 @@ def test_analytics_access_and_incomplete_observation_windows(accounts):
     viewer.get('/analytics',params={'workspaceId':WORKSPACE},expected=403)
     owner.get('/analytics',params={'workspaceId':FINANCE},expected=403)
     owner.get('/analytics',expected=403)
+    admin.get('/analytics',params={'days':31},expected=400)
+    # Compare the same past and current activity without assuming a fresh demo.
+    scope={'workspaceId':WORKSPACE}
+    participants=admin.get('/analytics',params=scope)['sampleActors']
+    scoped=owner.get('/analytics',params=scope)
+    assert scoped['privacySuppressed'] == (participants < 5)
+    if scoped['privacySuppressed']:
+        assert scoped['sampleActors'] is None
+        assert all(m['value'] is None and m['status']=='suppressed' for m in scoped['metrics'])
+        assert all(f['matureSteps'] is None for f in scoped['funnels'].values())
     summary=admin.get('/analytics',params={'days':7})
     assert [m['id'] for m in summary['metrics']]==[f'B{i:02d}' for i in range(1,13)]
     assert summary['quality']['isSynthetic'] is True

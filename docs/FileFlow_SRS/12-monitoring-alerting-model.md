@@ -84,6 +84,6 @@ Prometheus скрейпить `api:8000`, `node-exporter:9100`, власний e
 | Відтворити недоступний scanner у тесті | A03/A04 за умови досягнення порогів; upload залишається PROCESSING/PENDING_SCAN. |
 | Подати тестові значення RAM, диска, backup age і TLS | A05/A06/A08/A09 спрацьовують на відповідному боці межі. |
 | Зупинити exporter; окремо вимкнути тестову VM пілота | Локально A10 для exporter; незалежний probe потрібен для перевірки втрати всієї VM. |
-| Відновити recovery set | Новий timestamp відповідає підтвердженому snapshot, drill перевіряє байти й посилання. |
+| Створити й перевірити архів, потім виконати ізольоване відновлення | `backup.py create` після перевірки архіву записує час знімка `snapshotAt` для O13. `backup.py drill` перевіряє контрольні суми й посилання БД та залишає час точки відновлення без змін. |
 
-Попередня локальна верифікація зафіксувала чотири доступні scrape targets, проходження `promtool check rules` для десяти правил і реальний backup/restore drill. Перевірку маршрутизації до зовнішнього receiver виконують після його налаштування. [Звіт](../VERIFICATION.md#performance-monitoring-and-recovery) · [RMA workbook](./08-resiliency-model.md#3-rma-workbook).
+Перевірка 12.12.2026 зафіксувала чотири доступні scrape targets, проходження `promtool check rules` для десяти правил і реальний backup/restore drill. Перевірку маршрутизації до зовнішнього receiver виконують після його налаштування. [Звіт](../VERIFICATION.md#verification-on-2026-12-12) · [RMA workbook](./08-resiliency-model.md#3-rma-workbook).

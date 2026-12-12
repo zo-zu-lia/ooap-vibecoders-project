@@ -11,19 +11,20 @@
 | Компонент | Відповідальність |
 |---|---|
 | **SPA (web)** | Інтерфейс, стан завантаження, відображення версій, доступу й помилок |
-| **Backend API/BFF** | SSO-сесії, RBAC/ACL, файли, папки, версії, signed URLs, політики, пошук, аудит |
+| **Backend API/BFF** | SSO-сесії, RBAC/ACL, файли, папки, версії, signed URLs, політики, пошук, аудит, аналітика та метрики |
 | **PostgreSQL** | Транзакційні метадані, ACL, користувачі, sessions, jobs, аудит, idempotency keys |
-| **Object storage (S3-compatible)** | Реальні байти файлів, multipart upload, шифрування, lifecycle cleanup |
+| **Object storage (S3-compatible)** | Приватні об’єкти, multipart upload і пряме передавання байтів. Шифрування робочих томів заплановано для пілота |
 | **Background worker** | SHA-256, антивірусна перевірка, повторні задачі, очищення прострочених файлів і upload-сесій |
 | **Corporate IdP** | Автентифікація співробітників, корпоративні групи, керування обліковими записами |
 
-### 5.2. Контейнерна діаграма
+### 5.2. Контейнерна діаграма корпоративного пілота
+
+Локальна конфігурація використовує HTTP на loopback, Dex і MinIO. [Модель розгортання](./10-deployment-model.md) показує обидва профілі.
 
 ```mermaid
 flowchart LR
     U[Браузер працівника]
     I[Corporate IdP — OIDC]
-    S[(Private S3 storage)]
 
     subgraph COMPANY[Інфраструктура однієї компанії]
         P[HTTPS / Reverse Proxy]
@@ -31,18 +32,22 @@ flowchart LR
         A[FileFlow API + BFF]
         W[FileFlow Worker]
         D[(PostgreSQL)]
+        AV[ClamAV]
+        S[(Private S3 storage)]
     end
 
-    U -->|HTTPS| P
+    U <-->|HTTPS, app і storage| P
     P --> F
     P --> A
     U <-->|SSO через redirect| I
     A <-->|OIDC login / callback| I
     A <-->|SQL transaction| D
     W <-->|Jobs, ACL, status| D
-    A -->|Issue signed URLs / metadata| S
+    A -->|Multipart control API| S
+    A -->|Signed URLs| P
+    W <-->|INSTREAM / verdict| AV
     W -->|Read, verify, purge| S
-    U <-->|PUT/GET байтів через signed URL| S
+    P <-->|PUT/GET байтів через signed URL| S
 ```
 
 У цьому дизайні **файлові байти не проходять через бекенд API**, тому великий upload не споживає його мережеві потоки. Бекенд виконує тільки авторизацію, видачу підписаних операцій і зміну метаданих. Сховище залишається приватним; браузер може звернутися до нього лише за адресою з конкретним методом, об'єктом і строком дії.
@@ -58,6 +63,7 @@ flowchart TB
     SEARCH[Metadata Search]
     ADMIN[Policies + Audit]
     JOBS[Jobs / Uploads]
+    ANALYTICS[Analytics]
     DB[(Shared PostgreSQL)]
 
     API --> AUTH
@@ -65,6 +71,8 @@ flowchart TB
     API --> SHARING
     API --> SEARCH
     API --> ADMIN
+    API --> ANALYTICS
+    ANALYTICS --> DB
     API --> JOBS
     AUTH --> DB
     FILES --> DB
@@ -97,9 +105,10 @@ flowchart TB
 stateDiagram-v2
     [*] --> UPLOADING: upload session created
     UPLOADING --> PENDING_SCAN: complete + commit metadata
-    UPLOADING --> EXPIRED: TTL / cancel
+    UPLOADING --> EXPIRED: TTL
     PENDING_SCAN --> CLEAN: SHA-256 + AV passed
-    PENDING_SCAN --> REJECTED: SHA-256 or AV failed
+    PENDING_SCAN --> REJECTED: checksum mismatch or threat detected
+    PENDING_SCAN --> PENDING_SCAN: scanner unavailable
     CLEAN --> TRASHED: soft-delete
     REJECTED --> TRASHED: soft-delete
     TRASHED --> CLEAN: recover, if clean version exists
@@ -108,4 +117,4 @@ stateDiagram-v2
     PURGED --> [*]
 ```
 
-Тут показано узагальнений стан файла/завантаження. У реалізації **стан `PENDING_SCAN`/`CLEAN`/`REJECTED` належить версії**, а `TRASHED`/`PURGING`/`PURGED` — життєвому циклу файла. Для оновлюваного файла попередня версія `CLEAN` залишається доступною, поки нова проходить перевірку.
+Тут показано узагальнений стан файла/завантаження. У реалізації **стан `PENDING_SCAN`/`CLEAN`/`REJECTED` належить версії**, а `TRASHED`/`PURGING`/`PURGED` — життєвому циклу файла. Для оновлюваного файла попередня версія `CLEAN` залишається доступною, поки нова проходить перевірку. Скасування в браузері перериває передачу. Незавершена сесія залишається до закінчення TTL і подальшого очищення.

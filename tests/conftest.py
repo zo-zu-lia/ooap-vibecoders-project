@@ -58,6 +58,7 @@ def validate_contract(method,route,response):
                 format_checker=jsonschema.FormatChecker()).validate(response.json())
         COVERED.add((method.upper(),path))
         return
+    pytest.fail(f'Undocumented API operation: {method} {route}')
 
 
 class Form(HTMLParser):

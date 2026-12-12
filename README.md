@@ -26,9 +26,9 @@ Docker Compose запускає API, worker, PostgreSQL, приватне S3-с�
 | 5 | [Error Handling Design](./docs/FileFlow_SRS/05-error-handling.md) | REST API, контракти відповідей, коди помилок та стратегії обробки |
 | 6 | [Concurrency Patterns Usage](./docs/FileFlow_SRS/06-concurrency-patterns.md) | П’ять сценаріїв конкурентного виконання, діаграми послідовності та гарантії коректності |
 
-[OpenAPI-контракт](./docs/FileFlow_OpenAPI.yaml) описує 29 REST-операцій у форматі OpenAPI 3.0.3.
+[OpenAPI-контракт](./docs/FileFlow_OpenAPI.yaml) описує 35 REST-операцій у форматі OpenAPI 3.0.3.
 
-## Додаткові моделі
+## Завдання 3 — додаткові моделі
 
 
 | Документ | Зміст |

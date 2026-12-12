@@ -6,10 +6,10 @@
 
 ### 7.1. Контракт та загальні правила
 
-Повний машинозчитуваний контракт — **[`FileFlow_OpenAPI.yaml`](../FileFlow_OpenAPI.yaml)**. Його можна вставити у [Swagger Editor](https://editor.swagger.io/) або відкрити у Swagger UI. Специфікація містить **29 HTTP-операцій**, схеми запитів та відповідей, security scheme (session cookie), обов'язкові заголовки і типізовані відповіді з помилками. Адреса `https://files.example.corp/api/v1` — умовна.
+Повний машинозчитуваний контракт — **[`FileFlow_OpenAPI.yaml`](../FileFlow_OpenAPI.yaml)**. Його можна вставити у [Swagger Editor](https://editor.swagger.io/) або відкрити у Swagger UI. Специфікація містить **35 HTTP-операцій**, схеми запитів та відповідей, security scheme (session cookie), обов'язкові заголовки і типізовані відповіді з помилками. Адреса `https://files.example.corp/api/v1` — умовна.
 
 - **Формат:** JSON UTF-8; типовий префікс `/api/v1`; дати — RFC 3339 / ISO 8601 UTC.
-- **Авторизація:** `__Host-fileflow_session` cookie; якщо її немає або сесія недійсна — `401`.
+- У профілі HTTPS сесія використовує cookie `__Host-fileflow_session`, локально через HTTP — `fileflow_session`. Відсутня або недійсна сесія дає `401`.
 - **CSRF:** кожен JSON-запит, що змінює стан (`POST`, `PUT`, `PATCH`, `DELETE`), передає `X-CSRF-Token`, отриманий через `GET /me`. Виняток — браузерні OIDC redirects, які мають власну перевірку `state`.
 - **Ідемпотентність:** для створення upload-сесій, `complete`, відновлення версій, відновлення з кошика і створення share-link обов'язковий `Idempotency-Key` (UUID). Однаковий ключ із таким самим тілом дає ту саму збережену відповідь протягом 24 год; той самий ключ з іншим тілом — `409 IDEMPOTENCY_KEY_REUSED`.
 - **Доступ:** персональні права перевіряються **на сервері під час кожної видачі signed URL**. Неавторизоване існування об'єкта може маскуватися відповіддю `404`.
@@ -28,11 +28,11 @@
 | 6 | `GET /workspaces/{workspaceId}/policy` | Прочитати квоту / retention; `200` | `403`, `404` |
 | 7 | `PUT /workspaces/{workspaceId}/policy` | Оновити квоту / retention; `200` | `400`, `403`, `404`, `409` |
 | 8 | `GET /workspaces/{workspaceId}/trash` | Переглянути кошик; `200` | `403`, `404` |
-| 9 | `POST /folders/{folderId}/uploads` | Створити сесію нового файла; `201` | `400`, `403`, `404`, `409`, `422` |
+| 9 | `POST /folders/{folderId}/uploads` | Створити сесію нового файла; `201` | `400`, `403`, `404`, `409`, `429` |
 | 10 | `POST /files/{fileId}/uploads` | Сесія нової версії; `201` | `400`, `403`, `404`, `409` |
 | 11 | `GET /uploads/{uploadId}/parts/{partNumber}/url` | Підписаний PUT URL частини; `200` | `400`, `403`, `404`, `409`, `429` |
 | 12 | `POST /uploads/{uploadId}/complete` | Завершити multipart і запланувати сканування; `202` | `400`, `409`, `422`, `429`, `503` |
-| 13 | `GET /uploads/{uploadId}` | Стан `PROCESSING/READY/REJECTED/CONFLICT`; `200` | `403`, `404`, `429` |
+| 13 | `GET /uploads/{uploadId}` | Стан `INITIATED/PROCESSING/READY/REJECTED/CONFLICT/EXPIRED`; `200` | `403`, `404`, `429` |
 | 14 | `GET /files/{fileId}` | Метадані, поточна й придатна версії; `200` | `403`, `404` |
 | 15 | `GET /files/{fileId}/versions` | Історія незмінних версій; `200` | `403`, `404` |
 | 16 | `POST /files/{fileId}/versions/{versionNo}/restore` | Відновлення версії як нової; `201` | `403`, `404`, `409`, `422` |
@@ -49,6 +49,12 @@
 | 27 | `POST /share-links/resolve` | Розв'язати внутрішнє посилання; `200` | `400`, `403`, `404`, `422` |
 | 28 | `GET /search` | Шукати дозволені файли за назвою; `200` | `400`, `403`, `429` |
 | 29 | `GET /audit-events` | Переглянути аудит (security admin); `200` | `401`, `403`, `429` |
+| 30 | `GET /users` | Довідник активних працівників, `200` | `401`, `429` |
+| 31 | `GET /shared-files` | До 500 активних файлів із персональним дозволом, `200` | `401`, `429` |
+| 32 | `GET /admin/workspaces` | Усі простори для адміністратора безпеки без надання файлових прав, `200` | `401`, `403`, `429` |
+| 33 | `GET /admin/jobs` | До 100 останніх задач у стані `FAILED` для адміністратора безпеки, `200` | `401`, `403`, `429` |
+| 34 | `POST /admin/jobs/{jobId}/retry` | Адміністратор безпеки повертає задачу `FAILED` у чергу, `200` | `400`, `403`, `409`, `429` |
+| 35 | `GET /analytics` | [12 метрик і 2 воронки](./11-analytics-model.md) за 1–30 днів для власника простору або адміністратора безпеки, `200` | `400`, `403`, `404`, `429` |
 
 **Примітка:** усі endpoint-и також можуть повернути `500`; залежності зі сховищем — `503`. У YAML перелік кодів наведено **окремо для кожної операції**. Таблиця показує найхарактерніші з них, а не повний перелік.
 
@@ -85,12 +91,13 @@ Content-Type: application/json
 }
 ```
 
-Далі клієнт отримує URL кожної частини через `GET /uploads/{uploadId}/parts/{partNumber}/url`, робить `PUT` безпосередньо в object storage, збирає ETag кожної частини та викликає `POST /uploads/{uploadId}/complete` із масивом `[{"partNumber": 1, "etag": "..."}, ...]`. Успішна відповідь `202 Accepted` **ще не дає права скачувати файл**: потрібно дочекатися `READY` за `GET /uploads/{uploadId}`.
+Клієнт отримує URL частин через `GET /uploads/{uploadId}/parts/{partNumber}/url`, надсилає кожну частину через `PUT` у сховище та збирає ETag. Тіло `POST /uploads/{uploadId}/complete` для двох частин має вигляд `{"parts":[{"partNumber":1,"etag":"etag-1"},{"partNumber":2,"etag":"etag-2"}]}`. Після `202 Accepted` клієнт чекає статусу `READY` у `GET /uploads/{uploadId}` для доступу до нової версії.
 
 #### B. Конкурентна заміна файла
 
 ```http
 POST /api/v1/files/00000000-0000-4000-8000-000000000301/uploads HTTP/1.1
+Cookie: __Host-fileflow_session=<session-cookie>
 X-CSRF-Token: <csrf-token>
 Idempotency-Key: 00000000-0000-4000-8000-000000000102
 Content-Type: application/json
@@ -118,7 +125,7 @@ Content-Type: application/json
 }
 ```
 
-Повертає `201` із `id`, `recipientUserId`, `expiresAt` і URL вигляду `https://files.example.corp/share#token=<opaque-secret>`. Одержувач повинен бути **конкретним корпоративним користувачем**, підтвердженим через SSO. SPA передає токен у JSON `POST /share-links/resolve`; відповідь містить підписаний download URL тільки для `CLEAN` версії. Повторне відкриття після revoke дає `403/404` залежно від політики приховування ресурсу.
+Повертає `201` із `id`, `recipientUserId`, `expiresAt` і URL вигляду `https://files.example.corp/#share=<opaque-secret>`. Одержувач повинен бути **конкретним корпоративним користувачем**, підтвердженим через SSO. SPA передає токен у JSON `POST /share-links/resolve`; відповідь містить підписаний download URL тільки для `CLEAN` версії. Для адресата відкликане або прострочене посилання дає `404`, для іншого користувача відомий токен дає `403`.
 
 ## 8. Error Handling Design
 
@@ -128,7 +135,7 @@ Content-Type: application/json
 
 ```json
 {
-  "type": "https://docs.example.corp/problems/version-conflict",
+  "type": "urn:fileflow:problem:version-conflict",
   "title": "Conflict",
   "status": 409,
   "detail": "Поточна версія файла відрізняється від expectedVersionNo.",
@@ -150,8 +157,8 @@ Content-Type: application/json
 | **403** Forbidden | `ACCESS_DENIED` | Роль `VIEWER` намагається завантажити нову версію; чужий share-link | Заборонити дію, записати security audit; не розкривати приватні метадані |
 | **404** Not Found | `NOT_FOUND` | Ідентифікатор не існує або об'єкт приховано від користувача | Показати «Об'єкт недоступний»; не розкривати факт існування чужого ресурсу |
 | **409** Conflict | `VERSION_CONFLICT`, `QUOTA_EXCEEDED`, `IDEMPOTENCY_KEY_REUSED`, `FILE_PURGING` | Другий одночасний commit, переповнена квота, повтор ключа з іншим тілом, purge | Оновити актуальний стан; запропонувати створити окрему копію; не повторювати без зміни передумов |
-| **422** Unprocessable Content | `CHECKSUM_MISMATCH`, `CONTENT_REJECTED`, `QUARANTINED` | SHA-256 не збігається або файл не пройшов AV-перевірку | Файл не доступний для скачування; пояснити причину та запропонувати повторний upload / звернення до адміністратора |
-| **429** Too Many Requests | `RATE_LIMITED` | Багато REST-запитів протягом хвилини | Відповідати із заголовком `Retry-After`; клієнт виконує обмежений retry з backoff та jitter |
+| **422** Unprocessable Entity | `INVALID_PARTS`, `VERSION_NOT_CLEAN`, `QUARANTINED` | Маніфест частин не збігається з даними сховища, версія непридатна для відновлення або файл у карантині | Перевірити маніфест або вибрати перевірену версію |
+| **429** Too Many Requests | `RATE_LIMITED` | Багато REST-запитів протягом хвилини | Відповідати із заголовком `Retry-After`; клієнт виконує обмежений retry з експоненційною затримкою |
 | **500** Internal Server Error | `INTERNAL_ERROR` | Непередбачений збій | Показати `requestId`; приховати stack trace; створити алерт для повторюваних збоїв |
 | **503** Service Unavailable | `DEPENDENCY_UNAVAILABLE` | Тимчасово недоступна БД або object storage | Backoff/retry **лише для безпечних або ідемпотентних операцій**, алерт і перевірка залежності |
 
@@ -159,7 +166,7 @@ Content-Type: application/json
 
 ```json
 {
-  "type": "https://docs.example.corp/problems/validation-failed",
+  "type": "urn:fileflow:problem:validation-failed",
   "title": "Bad Request",
   "status": 400,
   "detail": "Не вдалося перевірити запит.",
@@ -167,20 +174,22 @@ Content-Type: application/json
   "requestId": "00000000-0000-4000-8000-000000000601",
   "retryable": false,
   "invalidParams": [
-    { "name": "sizeBytes", "reason": "Максимум 2147483648 байтів" }
+    { "name": "body.sizeBytes", "reason": "Максимум 2147483645 байтів" }
   ]
 }
 ```
 
-**Приклад `422` після перевірки файла:**
+**Приклад `422` під час запиту посилання на файл без доступної `CLEAN`-версії після відхилення сканером**
+
+Причину асинхронного відхилення `CHECKSUM_MISMATCH` або `CONTENT_REJECTED` клієнт отримує в `errorCode` сесії завантаження зі статусом `REJECTED`.
 
 ```json
 {
-  "type": "https://docs.example.corp/problems/content-rejected",
-  "title": "Unprocessable Content",
+  "type": "urn:fileflow:problem:quarantined",
+  "title": "Unprocessable Entity",
   "status": 422,
   "detail": "Версія не пройшла перевірку безпечності й недоступна для скачування.",
-  "code": "CONTENT_REJECTED",
+  "code": "QUARANTINED",
   "requestId": "00000000-0000-4000-8000-000000000602",
   "retryable": false
 }

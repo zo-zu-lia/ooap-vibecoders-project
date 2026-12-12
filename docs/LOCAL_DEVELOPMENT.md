@@ -113,8 +113,8 @@ those monitoring services.
 
 ## Implemented behavior
 
-- All 29 documented REST operations, plus authenticated directory, direct-grant
-  discovery, administrator job management and analytics helpers.
+- The [OpenAPI contract](FileFlow_OpenAPI.yaml) covers all 35 REST operations under
+  `/api/v1`, including the user directory, direct grants, admin views, job retries and analytics.
 - Server-side OIDC sessions, CSRF protection, effective workspace/group/file
   permissions, private filename search, and append-only audit records. The
   application database role cannot rewrite or truncate audit history.

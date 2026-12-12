@@ -9,7 +9,7 @@ storage transfers as the HTTP integration tests.
 
 ## Automated checks
 
-**43 tests passed across the module suites.**
+**43 tests passed in the October baseline.**
 
 | Suite | Passed | Evidence covered |
 |---|---:|---|
@@ -89,7 +89,7 @@ off-host disaster recovery targets remain outside these local measurements.
 
 FileFlow ran on an isolated Docker Desktop/WSL stack with PostgreSQL, MinIO,
 Dex, ClamAV and the repository's monitoring overlay. The
-[SRS checklist](FileFlow_SRS.md#додаткові-моделі--другий-етап) links all six
+[SRS checklist](FileFlow_SRS.md#завдання-3--додаткові-моделі) links all six
 model deliverables.
 
 ### Regression tests
@@ -143,7 +143,7 @@ and the existing local MinIO image reused. Migration exited with code 0.
 
 All **46 tests** passed across two runs. The worker fault suite ran separately
 because it stops the background worker. The other 35 tests ran together,
-including all five Chromium journeys and all 29 documented OpenAPI operations.
+including all five Chromium journeys and the 29 operations documented at the time.
 
 - B01 counted the upload and the recipient opening a link in the file's
   workspace. Neither event contributed to the recipient's other workspace.
@@ -152,7 +152,7 @@ including all five Chromium journeys and all 29 documented OpenAPI operations.
   application role. Each operation was tested inside a rollback-only transaction.
 - With 118 of 120 requests consumed in the demo owner's minute window, the
   browser suite waited for a fresh window. Both affected journeys passed.
-- All ten Mermaid diagrams rendered in Chromium. Prometheus accepted all ten
+- All ten Task 3 diagrams rendered in Chromium. Prometheus accepted all ten
   rules. Synthetic inputs exercised their firing conditions.
 
 The standard 50-request browse burst with two accounts returned 50 successful
@@ -172,3 +172,21 @@ The encrypted backup restored 23 objects and 17 active files in 3.02 seconds
 in a separate database and bucket. Checksums and database references matched.
 After recovery, all four Prometheus targets were up. A04 cleared when the
 simulated scanner failure left its 15-minute observation window.
+
+### Contract update on 2026-12-12
+
+The updated OpenAPI 3.0.3 document (contract version 1.1.0) covers **35
+operations** under `/api/v1`. The six additions document existing behavior
+for the user directory, shared files, administrative workspaces, failed jobs,
+job retries and analytics. The Markdown endpoint table, FastAPI routes and
+OpenAPI method/path pairs agree.
+
+In a separate isolated deployment, **36 tests passed** across all non-worker
+suites and the scanner failure and retry scenario. The HTTP tests validated
+responses for **35 of 35 operations** against the updated contract. This
+measures operation coverage. It does not cover every possible error response.
+The earlier 46-test run above used the previous contract.
+
+Swagger Parser validated the specification. The Markdown JSON examples passed
+schema validation, all 102 internal links resolved, and Chromium rendered all
+20 Mermaid diagrams across the base specification and Task 3.
