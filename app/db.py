@@ -28,9 +28,15 @@ def pool():
 
 
 @contextmanager
-def connection():
+def connection(*, autocommit=False):
     with pool().connection() as conn:
-        yield conn
+        if autocommit:
+            conn.autocommit = True
+        try:
+            yield conn
+        finally:
+            if autocommit and not conn.closed:
+                conn.autocommit = False
 
 
 def close_pool():

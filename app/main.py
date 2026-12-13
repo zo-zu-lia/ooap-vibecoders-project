@@ -18,7 +18,7 @@ from starlette.exceptions import HTTPException
 
 from . import analytics, core, observability, security, storage, uploads
 from .config import settings
-from .db import connection,close_pool
+from .db import close_pool, connection, pool
 from .errors import Problem, problem_response
 
 log = logging.getLogger('fileflow')
@@ -28,10 +28,15 @@ log = logging.getLogger('fileflow')
 async def lifespan(app):
     security.cipher()  # Fail startup for missing/weak encryption key.
     storage.initialize_bucket()
+    db_pool = pool()
+    db_pool.resize(db_pool.max_size)
+    db_pool.wait(timeout=8)
     analytics.start()
-    yield
-    analytics.stop()
-    close_pool()
+    try:
+        yield
+    finally:
+        analytics.stop()
+        close_pool()
 
 
 app = FastAPI(title='FileFlow',version='1.0.0',lifespan=lifespan,docs_url=None,redoc_url=None)

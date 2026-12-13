@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import textwrap
 from pathlib import Path
 import time
 import re
@@ -16,6 +18,14 @@ import jsonschema
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = os.getenv('FILEFLOW_TEST_ORIGIN', 'http://localhost:8080')
+
+
+def database_check(source):
+    """Run bounded checks inside the private service network; never publish PostgreSQL."""
+    source = 'from app.db import close_pool\ntry:\n' + textwrap.indent(source, '    ') + '\nfinally:\n    close_pool()\n'
+    result = subprocess.run([str(ROOT/'scripts/compose.sh'),'exec','-T','api','python','-c',source],
+                            check=True,text=True,capture_output=True,timeout=30)
+    return json.loads(result.stdout.strip()) if result.stdout.strip() else None
 
 
 def json_schema(value):
@@ -48,6 +58,7 @@ def validate_contract(method,route,response):
                 format_checker=jsonschema.FormatChecker()).validate(response.json())
         COVERED.add((method.upper(),path))
         return
+    pytest.fail(f'Undocumented API operation: {method} {route}')
 
 
 class Form(HTMLParser):
@@ -65,8 +76,8 @@ class Form(HTMLParser):
 
 
 class API:
-    def __init__(self, role):
-        self.client = httpx.Client(base_url=ORIGIN, follow_redirects=True, timeout=35)
+    def __init__(self, role, *, origin=ORIGIN):
+        self.client = httpx.Client(base_url=origin, follow_redirects=True, timeout=35)
         page = self.client.get('/auth/login')
         form = Form()
         form.feed(page.text)
@@ -76,7 +87,7 @@ class API:
         response = self.client.post(urljoin(str(page.url), form.action), data=form.fields)
         assert response.status_code == 200, f'OIDC login failed: {response.status_code}'
         self.me = self.get('/me')
-        self.client.headers.update({'X-CSRF-Token': self.me['csrfToken'], 'Origin': ORIGIN})
+        self.client.headers.update({'X-CSRF-Token': self.me['csrfToken'], 'Origin': origin})
 
     def request(self, method, route, *, expected=200, key=None, **kwargs):
         headers = kwargs.pop('headers', {})

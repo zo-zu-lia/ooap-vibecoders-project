@@ -103,7 +103,14 @@ def test_scanner_unavailable_keeps_pending_and_retries_safely(accounts):
         assert result["error_code"] == "SCANNER_UNAVAILABLE"
     assert owner.get(f"/uploads/{session['uploadId']}")["status"] == "PROCESSING"
     owner.get(f"/files/{accepted['fileId']}/download-link", expected=409)
-    accounts["security"].post(f"/admin/jobs/{job['id']}/retry")
+    admin = accounts["security"]
+    owner.get("/admin/jobs", expected=403)
+    failed = next(j for j in admin.get("/admin/jobs") if j["id"] == job["id"])
+    assert failed["kind"] == "SCAN" and failed["error_code"] == "SCANNER_UNAVAILABLE"
+    retry = f"/admin/jobs/{job['id']}/retry"
+    owner.post(retry, expected=403)
+    assert admin.post(retry) == {"id": job["id"], "status": "QUEUED"}
+    admin.post(retry, expected=409)
     assert process(claim(job))["state"] == "DONE"
     assert owner.wait_scan(session)["status"] == "READY"
 

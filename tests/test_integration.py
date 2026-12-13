@@ -20,6 +20,11 @@ def test_auth_browse_folders_and_validation(accounts):
     spaces = owner.get('/workspaces')
     assert [s['id'] for s in spaces] == [WORKSPACE]
     assert admin.get('/workspaces') == []
+    assert FINANCE_USER in {u['id'] for u in owner.get('/users')}
+    owner.get('/admin/workspaces', expected=403)
+    admin_spaces = admin.get('/admin/workspaces')
+    assert {WORKSPACE, FINANCE} <= {s['id'] for s in admin_spaces}
+    assert all(s['myRole'] is None for s in admin_spaces)
     owner.get(f'/workspaces/{FINANCE}/items', expected=403)
     name = 'Integration '+uuid4().hex[:8]
     body = dict(parentId=ROOT_FOLDER, name=name)
@@ -112,10 +117,15 @@ def test_permissions_search_and_addressed_sharing(accounts):
     if hidden.status_code == 200:
         assert hidden.json()['items'] == []
     owner.request('PUT', f'/files/{fid}/permissions/{FINANCE_USER}', json={'role':'VIEWER'})
+    assert fid in {f['id'] for f in finance.get('/shared-files')}
     assert finance.get(f'/files/{fid}/download-link')['versionNo'] == 1
-    assert fid in [x['id'] for x in finance.get('/search', params={'workspaceId':WORKSPACE,'q':unique})['items']]
+    shared = finance.get('/search', params={'workspaceId': WORKSPACE, 'q': unique})['items']
+    assert [(item['id'], item['myRole'], item['downloadableVersionNo']) for item in shared] == [(fid, 'VIEWER', 1)]
+    owned = owner.get('/search', params={'workspaceId': WORKSPACE, 'q': unique})['items']
+    assert [(item['id'], item['myRole'], item['downloadableVersionNo']) for item in owned] == [(fid, 'OWNER', 1)]
     assert owner.get(f'/files/{fid}/permissions')
     owner.request('DELETE', f'/files/{fid}/permissions/{FINANCE_USER}', expected=204)
+    assert fid not in {f['id'] for f in finance.get('/shared-files')}
     finance.get(f'/files/{fid}/download-link', expected=403)
     key = str(uuid4())
     body = {'recipientUserId':FINANCE_USER, 'expiresInHours':1}

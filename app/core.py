@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import settings
 from .db import connection
 from .errors import Problem
-from .security import (Actor, audit, digest, file_access, get_actor, idempotency_get, idempotency_put,
+from .security import (Actor, ROLE_ORDER, audit, digest, file_access, get_actor, idempotency_get, idempotency_put,
                        lock_workspace, normalize_name, now, workspace_access, workspace_role)
 
 router = APIRouter(prefix='/api/v1')
@@ -58,13 +58,15 @@ def folder_json(row):
 
 
 def file_json(conn,row,actor=None):
-    latest = conn.execute("SELECT max(version_no) AS n FROM file_versions WHERE file_id=%s AND scan_status='CLEAN'",(row['id'],)).fetchone()['n']
+    if 'downloadable_version_no' in row:
+        latest = row['downloadable_version_no']
+    else:
+        latest = conn.execute("SELECT max(version_no) AS n FROM file_versions WHERE file_id=%s AND scan_status='CLEAN'",(row['id'],)).fetchone()['n']
     role = row.get('my_role')
     if actor and not role:
         inherited = workspace_role(conn,actor.id,row['workspace_id'])
         grant = conn.execute('SELECT role FROM file_permissions WHERE file_id=%s AND user_id=%s',(row['id'],actor.id)).fetchone()
-        order = {None:0,'VIEWER':1,'EDITOR':2,'OWNER':3}
-        role = max([inherited,grant['role'] if grant else None],key=order.get)
+        role = max((inherited, grant['role'] if grant else None), key=lambda value: ROLE_ORDER.get(value, 0))
     return dict(id=row['id'],workspaceId=row['workspace_id'],folderId=row['folder_id'],name=row['name'],
                 latestVersionNo=row['latest_version_no'],downloadableVersionNo=latest,deletedAt=row['deleted_at'],
                 purgeAt=row['purge_at'],legalHold=row['legal_hold'],updatedAt=row['updated_at'],myRole=role)
@@ -146,8 +148,9 @@ def admin_workspaces(actor: Actor=Depends(get_actor)):
 def items(workspaceId: UUID,parentId: UUID|None=None,cursor: str|None=Query(None,max_length=4096),actor: Actor=Depends(get_actor)):
     with connection() as conn:
         workspace_access(conn,actor,workspaceId)
-        parent = parentId or root_folder(conn,workspaceId)
-        if not conn.execute('SELECT 1 FROM folders WHERE id=%s AND workspace_id=%s',(parent,workspaceId)).fetchone():
+        parent = parentId if parentId is not None else root_folder(conn, workspaceId)
+        if parentId is not None and not conn.execute(
+                'SELECT 1 FROM folders WHERE id=%s AND workspace_id=%s', (parent, workspaceId)).fetchone():
             raise Problem(404,'NOT_FOUND','Folder not found in this workspace.')
         scope=f'items:{workspaceId}:{parent}'
         pos=cursor_decode(cursor,scope)
@@ -366,16 +369,23 @@ def resolve_share(body: ResolveInput,request: Request,actor: Actor=Depends(get_a
         share=conn.execute('SELECT * FROM share_links WHERE secret_hash=%s FOR SHARE',(digest(body.token),)).fetchone()
         if share['recipient_user_id']!=actor.id:
             raise Problem(403,'ACCESS_DENIED','This link is assigned to another corporate recipient.')
-        request.state.analytics_attempt=dict(event_name='share.resolve_attempted',workspace_id=loc['workspace_id'],resource_id=share['id'],operation_id=request.state.request_id)
-        if share['revoked_at'] or share['expires_at']<=now():
+        checked_at=now()
+        request.state.analytics_attempt=dict(
+            event_name='share.resolve_attempted',workspace_id=loc['workspace_id'],
+            resource_id=share['id'],operation_id=request.state.request_id,occurred_at=checked_at,
+        )
+        if share['revoked_at'] or share['expires_at']<=checked_at:
             raise Problem(404,'NOT_FOUND','Share link has expired or been revoked.')
         row=conn.execute("SELECT * FROM files WHERE id=%s AND purge_state='ACTIVE' FOR SHARE",(share['file_id'],)).fetchone()
         if not row:
             raise Problem(404,'NOT_FOUND','Shared file is no longer available.')
         download=download_for_file(conn,row,actor,request.state.request_id)
+        request.state.analytics_workspace=row['workspace_id']
         audit(conn,actor.id,'SHARE_RESOLVED',row['id'],request.state.request_id,workspace_id=row['workspace_id'])
         from .analytics import record_event
-        record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,workspace_id=row['workspace_id'],resource_id=share['id'],operation_id=request.state.request_id)
+        record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,
+                     workspace_id=row['workspace_id'],resource_id=share['id'],
+                     operation_id=request.state.request_id,occurred_at=checked_at)
         return dict(fileId=row['id'],fileName=row['name'],download=download)
 
 
@@ -392,13 +402,24 @@ def search(request: Request,workspaceId: UUID,q: str=Query(min_length=2,max_leng
         pos=cursor_decode(cursor,scope)
         # Escape SQL wildcards: this API searches literal filename fragments.
         pattern='%'+q.casefold().replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
-        rows=conn.execute('''SELECT * FROM files WHERE workspace_id=%s AND purge_state='ACTIVE' AND normalized_name LIKE %s
-             AND (%s OR EXISTS(SELECT 1 FROM file_permissions p WHERE p.file_id=files.id AND p.user_id=%s))
-             AND (%s::text IS NULL OR (normalized_name,id)>(%s,%s::uuid)) ORDER BY normalized_name,id LIMIT 101''',
-             (workspaceId,pattern,bool(inherited),actor.id,pos[0] if pos else None,pos[0] if pos else None,pos[1] if pos else None)).fetchall()
+        rows = conn.execute('''SELECT f.*, p.role AS direct_role,
+                (SELECT max(v.version_no) FROM file_versions v
+                 WHERE v.file_id = f.id AND v.scan_status = 'CLEAN') AS downloadable_version_no
+            FROM files f
+            LEFT JOIN file_permissions p ON p.file_id = f.id AND p.user_id = %s
+            WHERE f.workspace_id = %s AND f.purge_state = 'ACTIVE' AND f.normalized_name LIKE %s
+              AND (%s OR p.role IS NOT NULL)
+              AND (%s::text IS NULL OR (f.normalized_name, f.id) > (%s, %s::uuid))
+            ORDER BY f.normalized_name, f.id LIMIT 101''',
+            (actor.id, workspaceId, pattern, bool(inherited),
+             pos[0] if pos else None, pos[0] if pos else None, pos[1] if pos else None)).fetchall()
         request.state.analytics_search=dict(workspace_id=workspaceId,result_bucket='zero' if not rows else 'one_or_more')
         request.state.analytics_workspace=workspaceId
-        return dict(items=[file_json(conn,row,actor) for row in rows[:100]],
+        results = []
+        for row in rows[:100]:
+            row['my_role'] = max((inherited, row['direct_role']), key=lambda value: ROLE_ORDER.get(value, 0))
+            results.append(file_json(conn, row))
+        return dict(items=results,
                     nextCursor=cursor_encode([rows[99]['normalized_name'],rows[99]['id']],scope) if len(rows)>100 else None)
 
 

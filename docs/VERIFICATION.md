@@ -1,4 +1,7 @@
-# Local verification — 2026-10-11
+# Local verification
+
+The baseline below was recorded on 2026-10-11. See the
+[latest verification](#verification-on-2026-12-12) for the updated deployment.
 
 The local Docker deployment was exercised with real PostgreSQL, S3 storage,
 Dex OIDC and ClamAV. The browser uses the same authenticated API and direct
@@ -6,7 +9,7 @@ storage transfers as the HTTP integration tests.
 
 ## Automated checks
 
-**43 tests passed across the module suites.**
+**43 tests passed in the October baseline.**
 
 | Suite | Passed | Evidence covered |
 |---|---:|---|
@@ -24,7 +27,7 @@ availability; the capacity test expires and cleans only its own sessions.
 
 The final API suite passed in 15.18 seconds. Its coverage artifact contains all
 29 operations from `FileFlow_OpenAPI.yaml`, with none missing. Search isolation
-checks allow existing grants to other demo files while asserting that the new,
+checks allow existing grants to other test files while asserting that the new,
 unshared file remains invisible.
 
 ## File-size and memory boundary
@@ -77,7 +80,120 @@ Generated evidence on this machine includes:
 - `.local/metadata-load.json`, `.local/backup-status.json`, `.local/restore-drill.json`
 - `.local/browser-desktop.png`, `.local/browser-mobile.png`, `.local/secret-check.json`
 
-The local profile uses loopback HTTP and five demo identities. Live volumes
+The local profile uses loopback HTTP and five test identities. Live volumes
 are not configured with disk encryption or KMS; recovery archives are encrypted.
 The full Firefox/Edge version matrix, 200-employee workload, monthly uptime and
 off-host disaster recovery targets remain outside these local measurements.
+
+## Verification on 2026-12-11
+
+FileFlow ran on an isolated Docker Desktop/WSL stack with PostgreSQL, MinIO,
+Dex, ClamAV and the repository's monitoring overlay. The
+[SRS checklist](FileFlow_SRS.md#завдання-3--додаткові-моделі) links all six
+model deliverables.
+
+### Regression tests
+
+The follow-up passed **36 regression tests** after the fixes. The 31 Linux
+tests exercised **all 29 documented OpenAPI operations** and covered concurrent
+OIDC refresh, search authorization, download-link expiry and the transition to
+purge. All five Chromium journeys passed.
+
+The retention policy specifies the effect confirmed by the audit. Purge
+removes the stored bytes and retains the file and version metadata in
+PostgreSQL. [Data retention policy](FileFlow_SRS/07-data-model.md#6-класифікація-та-data-retention-policy).
+
+### Metadata latency
+
+Each burst issued 50 concurrent requests through nginx, using two authenticated
+test accounts. All 200 requests succeeded and each burst met the **700 ms p95**
+target. The API used its configured 3-CPU limit and initialized its database pool
+before serving requests.
+
+| Run | Workload | p95 |
+|---|---|---:|
+| 1 | Browse after startup | 648.86 ms |
+| 2 | Browse | 549.03 ms |
+| 3 | Browse | 538.52 ms |
+| 4 | 25 browse and 25 search requests | 579.92 ms |
+
+Run `tests/metadata_load.py` to repeat a browse burst. The mixed run sent
+workspace item requests and filename searches together. These observations
+cover local request bursts. Sustained workload is a separate verification
+target.
+
+### Monitoring and alerting
+
+All four Prometheus scrape targets were up. Prometheus validated all 10 rules.
+The A06 regression test verified the 80% threshold, the 10-minute hold, byte
+and inode pressure on writable filesystems, and the exclusion of read-only
+and temporary filesystems. A06 stayed inactive during the live check while
+Prometheus observed 52 read-only filesystem series.
+
+Run `promtool test rules infra/monitoring/alerts.test.yml` to repeat the
+[alert regression](../infra/monitoring/alerts.test.yml). The local
+`.local/verified-*` reports contain the per-run timings, test results and API
+coverage.
+
+## Verification on 2026-12-12
+
+An isolated Compose deployment started with an empty PostgreSQL volume, new
+test credentials and the monitoring overlay. The application image was rebuilt
+and the existing local MinIO image reused. Migration exited with code 0.
+
+All **46 tests** passed across two runs. The worker fault suite ran separately
+because it stops the background worker. The other 35 tests ran together,
+including all five Chromium journeys and the 29 operations documented at the time.
+
+- B01 counted the upload and the recipient opening a link in the file's
+  workspace. Neither event contributed to the recipient's other workspace.
+  This correction applies to new events. Historical events were not rewritten.
+- PostgreSQL rejected UPDATE, DELETE and TRUNCATE on the audit log under the
+  application role. Each operation was tested inside a rollback-only transaction.
+- With 118 of 120 requests consumed in the test owner's minute window, the
+  browser suite waited for a fresh window. Both affected journeys passed.
+- All ten Task 3 diagrams rendered in Chromium. Prometheus accepted all ten
+  rules. Synthetic inputs exercised their firing conditions.
+
+The standard 50-request browse burst with two accounts returned 50 successful
+responses with p95 of 275.72 ms. A separate burst used 50 distinct Dex accounts
+with viewer access, one request each, split evenly between browse and search.
+All 50 succeeded with p95 of 225.87 ms. Both measurements cover short local
+bursts and exclude sign-in time.
+
+The [repeatable metadata checks](LOCAL_DEVELOPMENT.md#metadata-load) also
+passed on 2026-12-12. The default run returned 50 successful browse responses
+with p95 of **377.44 ms**. Running `.venv/bin/python tests/metadata_load.py --mixed`
+in an isolated project returned **50 of 50** successful responses with p95 of
+**266.81 ms**. Each of the 50 viewers made one timed request. All 25 browse
+and 25 search responses contained the 25 synthetic records.
+
+The maximum supported file (2,147,483,645 bytes in 256 parts) passed the
+ClamAV scan on the first attempt. The streamed download matched the original
+size and SHA-256. The worker purged the test file. This run took 270.97 seconds.
+Memory data was unavailable for that run because the sampler assumed a fixed
+project name. After switching to Compose statistics, a separate 16,777,217-byte
+transfer captured eight samples across all 11 running containers.
+
+The encrypted backup restored 23 objects and 17 active files in 3.02 seconds
+in a separate database and bucket. Checksums and database references matched.
+After recovery, all four Prometheus targets were up. A04 cleared when the
+simulated scanner failure left its 15-minute observation window.
+
+### Contract update on 2026-12-12
+
+The updated OpenAPI 3.0.3 document (contract version 1.1.0) covers **35
+operations** under `/api/v1`. The six additions document existing behavior
+for the user directory, shared files, administrative workspaces, failed jobs,
+job retries and analytics. The Markdown endpoint table, FastAPI routes and
+OpenAPI method/path pairs agree.
+
+In a separate isolated deployment, **36 tests passed** across all non-worker
+suites and the scanner failure and retry scenario. The HTTP tests validated
+responses for **35 of 35 operations** against the updated contract. This
+measures operation coverage. It does not cover every possible error response.
+The earlier 46-test run above used the previous contract.
+
+Swagger Parser validated the specification. The Markdown JSON examples passed
+schema validation, all 102 internal links resolved, and Chromium rendered all
+20 Mermaid diagrams across the base specification and Task 3.

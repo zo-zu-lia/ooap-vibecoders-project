@@ -156,7 +156,7 @@ def summarize(conn,start,end,workspace_id=None):
          LEFT JOIN audit_events a ON a.effect_key='scan:'||u.id::text AND a.action='SCAN_CLEAN'
          WHERE (%s::uuid IS NULL OR u.workspace_id=%s) AND u.created_at>=%s AND u.created_at<%s''',args).fetchall()
     observed_at=datetime.now(timezone.utc)
-    mature=[u for u in uploads if u['created_at']+timedelta(hours=24)<=observed_at]
+    mature_uploads=[u for u in uploads if u['created_at']+timedelta(hours=24)<=observed_at]
     committed=lambda u: bool(u['committed_at'] and u['committed_at']<=u['created_at']+timedelta(hours=24))
     ready=lambda u: bool(committed(u) and u['ready_at'] and u['ready_at']<=u['created_at']+timedelta(hours=24))
     latency_rows=conn.execute('''SELECT EXTRACT(EPOCH FROM a.created_at-u.created_at) AS elapsed FROM upload_sessions u
@@ -181,7 +181,7 @@ def summarize(conn,start,end,workspace_id=None):
           AND (s.revoked_at IS NULL OR e.occurred_at<=s.revoked_at)) AS resolved
        FROM share_links s JOIN files f ON f.id=s.file_id
        WHERE (%s::uuid IS NULL OR f.workspace_id=%s) AND s.created_at>=%s AND s.created_at<%s''',args).fetchall()
-    closed=[s for s in shares if s['expires_at']<=observed_at]
+    mature_shares=[s for s in shares if s['expires_at']<=observed_at]
     searches=conn.execute(f'''SELECT count(*) AS total,count(*) FILTER(WHERE result_bucket='zero') AS empty
        FROM analytics_events WHERE {scope} AND occurred_at>=%s AND occurred_at<%s
        AND event_name='search.executed' AND result='SUCCESS' ''',args).fetchone()
@@ -191,26 +191,41 @@ def summarize(conn,start,end,workspace_id=None):
     outcomes={r['event_name']:r for r in attempts}
     complete_attempt=outcomes.get('version.complete_attempted',dict(total=0,conflicts=0))
     recover_attempt=outcomes.get('file.recover_attempted',dict(total=0,successes=0))
+    def upload_steps(cohort):
+        return dict(initiated=len(cohort), committed=sum(committed(u) for u in cohort),
+                    ready=sum(ready(u) for u in cohort), linkIssued=sum(ready(u) and u['linked'] for u in cohort))
+
+    def share_steps(cohort):
+        # A recorded success also proves an attempt when the buffered event was dropped.
+        return dict(created=len(cohort), attempted=sum(s['attempted'] or s['resolved'] for s in cohort),
+                    resolved=sum(s['resolved'] for s in cohort))
+
+    mature_upload_steps=upload_steps(mature_uploads)
+    mature_share_steps=share_steps(mature_shares)
+    mature_upload_count=mature_upload_steps['initiated']
+    mature_share_count=mature_share_steps['created']
     metrics=[
         _metric('B01','Active employees',activity,'people',activity,dailyActive=daily),
         _metric('B02','Uploads started',len(uploads),sample=len(uploads)),
-        _metric('B03','Upload completion',_percent(sum(committed(u) for u in mature),len(mature)),'percent',len(mature),
-                status='observed' if mature else ('provisional' if uploads else 'unavailable')),
-        _metric('B04','Uploads ready within 24 hours',_percent(sum(ready(u) for u in mature),len(mature)),'percent',len(mature),
-                status='observed' if mature else ('provisional' if uploads else 'unavailable')),
+        _metric('B03','Upload completion',_percent(mature_upload_steps['committed'],mature_upload_count),'percent',mature_upload_count,
+                status='observed' if mature_uploads else ('provisional' if uploads else 'unavailable')),
+        _metric('B04','Uploads ready within 24 hours',_percent(mature_upload_steps['ready'],mature_upload_count),'percent',mature_upload_count,
+                status='observed' if mature_uploads else ('provisional' if uploads else 'unavailable')),
         _metric('B05','Time to ready (p95)',quantile(ready_times,.95),'seconds',len(ready_times),p50=quantile(ready_times,.5)),
         _metric('B06','Previous versions restored',restores,sample=restores),
         _metric('B07','Download links issued',downloads,sample=downloads),
         _metric('B08','Internal share links created',len(shares),sample=len(shares)),
-        _metric('B09','Recipient sharing conversion',_percent(sum(s['resolved'] for s in closed),len(closed)),'percent',len(closed),
-                status='observed' if closed else ('provisional' if shares else 'unavailable')),
+        _metric('B09','Recipient sharing conversion',_percent(mature_share_steps['resolved'],mature_share_count),'percent',mature_share_count,
+                status='observed' if mature_shares else ('provisional' if shares else 'unavailable')),
         _metric('B10','Searches with no results',_percent(searches['empty'],searches['total']),'percent',searches['total']),
         _metric('B11','Version completion conflicts',_percent(complete_attempt['conflicts'],complete_attempt['total']),'percent',complete_attempt['total']),
         _metric('B12','Trash recovery success',_percent(recover_attempt['successes'],recover_attempt['total']),'percent',recover_attempt['total'])]
-    funnels=dict(upload=dict(initiated=len(uploads),committed=sum(committed(u) for u in uploads),ready=sum(ready(u) for u in uploads),
-                              linkIssued=sum(ready(u) and u['linked'] for u in uploads),mature=len(mature),provisional=len(uploads)-len(mature)),
-                 sharing=dict(created=len(shares),attempted=sum(s['attempted'] for s in shares),resolved=sum(s['resolved'] for s in shares),
-                              mature=len(closed),provisional=len(shares)-len(closed)))
+    funnels=dict(
+        upload=dict(**upload_steps(uploads), mature=mature_upload_count,
+                    provisional=len(uploads)-mature_upload_count, matureSteps=mature_upload_steps),
+        sharing=dict(**share_steps(shares), mature=mature_share_count,
+                     provisional=len(shares)-mature_share_count, matureSteps=mature_share_steps),
+    )
     return dict(metrics=metrics,funnels=funnels,sampleActors=activity)
 
 
@@ -219,11 +234,11 @@ def project_daily():
     zone=ZoneInfo('Europe/Kyiv')
     today=datetime.now(zone).replace(hour=0,minute=0,second=0,microsecond=0)
     with connection() as conn:
-        # One instance at a time; late commits are included by recomputing seven days.
+        # Include a full day after the maximum 168-hour share window.
         if not conn.execute('SELECT pg_try_advisory_xact_lock(492815091) AS ok').fetchone()['ok']:
             return
         scopes=[None]+[r['id'] for r in conn.execute('SELECT id FROM workspaces').fetchall()]
-        for age in range(1,8):
+        for age in range(1,9):
             day=today-timedelta(days=age)
             for scope in scopes:
                 summary=summarize(conn,day,day+timedelta(days=1),scope)

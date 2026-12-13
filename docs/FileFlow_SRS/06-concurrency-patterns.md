@@ -37,8 +37,9 @@ sequenceDiagram
     end
     Note over SPA,S3: Не більше 4 PUT одночасно
     SPA->>API: POST /uploads/{id}/complete + Idempotency-Key
+    API->>DB: TX save manifest, COMPLETING, enqueue COMPLETE
     API->>S3: CompleteMultipartUpload(parts)
-    API->>DB: TX: reserve version, PENDING_SCAN, insert job
+    API->>DB: TX reserve version, PENDING_SCAN, enqueue SCAN
     API-->>SPA: 202 PROCESSING
     W->>DB: Claim scan job
     W->>S3: Read object, SHA-256 та AV
@@ -47,7 +48,7 @@ sequenceDiagram
     API-->>SPA: READY або REJECTED
 ```
 
-**Механізм.** Клієнт використовує пул до чотирьох одночасних upload-операцій. Номери та ETag частин зберігаються у сесії. Завершення передбачає серверну перевірку списку частин та атомарне створення pending-версії. Якщо S3 об'єкт уже зібрано, але commit до БД не відбувся, об'єкт не стає видимим і видаляється фоновим cleanup.
+**Механізм.** Браузер передає до чотирьох частин файла одночасно. API перевіряє номери й ETag частин, зберігає маніфест і ставить відкладену задачу `COMPLETE` перед викликом S3. У разі збою між збиранням об’єкта та записом версії worker повторює завершення. Якщо перевірки прав та версії успішні, транзакція фіксує версію і створює задачу `SCAN`. У разі конфлікту worker прибирає невикористаний об’єкт через `CLEANUP`.
 
 **Гарантія / тест:** 20 паралельних сесій з повторними `complete` не повинні створювати більше однієї версії **на одну сесію**.
 
@@ -76,15 +77,15 @@ sequenceDiagram
     A->>API: POST complete (session A)
     API->>DB: CAS latestVersionNo 3 → 4 у TX
     DB-->>API: Updated 1 row
-    API-->>A: 202 version 4 PENDING_SCAN
+    API-->>A: 202 PROCESSING, versionNo=4
     B->>API: POST complete (session B)
-    API->>DB: CAS latestVersionNo 3 → 4 у TX
-    DB-->>API: Updated 0 rows
+    API->>DB: Lock file and check expectedVersionNo=3
+    DB-->>API: latestVersionNo=4, conflict
     API-->>B: 409 VERSION_CONFLICT, current=4
-    Note over B,API: Клієнт може зберегти зміни як окремий файл
+    Note over B,API: B оновлює відомості про файл перед повторною спробою
 ```
 
-**Механізм.** Унікальний `(file_id, version_no)` і умова `WHERE latest_version_no = expectedVersionNo` забезпечують атомарність. Відхилена версія B не робиться поточною, однак локальні зміни B залишаються в клієнта; інтерфейс пропонує завантажити їх окремим файлом. Операція restore попередньої версії використовує ту саму перевірку.
+**Механізм.** Унікальний `(file_id, version_no)` і умова `WHERE latest_version_no = expectedVersionNo` забезпечують атомарність. Поточною залишається версія A. Зміни B зберігаються локально. Інтерфейс пропонує оновити відомості про файл і за потреби повторити завантаження. Операція restore попередньої версії використовує ту саму перевірку.
 
 **Гарантія / тест:** із двох конкурентних завершень при `expectedVersionNo=3` рівно одне резервує `4`, інше отримує `409`, і початкова версія `3` залишається незмінною.
 
@@ -107,8 +108,9 @@ sequenceDiagram
         E->>API: GET /files/{id}/download-link
         API->>DB: BEGIN + lock ACL revision FOR SHARE
         DB-->>API: Permission granted
-        API-->>E: signed GET URL (TTL 60 s)
+        API->>API: Generate signed GET URL under ACL lock
         API->>DB: COMMIT
+        API-->>E: signed GET URL (TTL 60 s)
     and Відкликання прав
         O->>API: DELETE /files/{id}/permissions/{userId}
         API->>DB: TX update ACL revision / revoke
@@ -129,7 +131,7 @@ sequenceDiagram
 
 ### C4. Конкурентні worker-и перевіряють файли
 
-**Проблема.** Два worker-процеси одночасно опитують одну чергу PostgreSQL; не можна двічі виконати ефект обробки того самого job, а збій worker не повинен втратити завдання.
+**Проблема.** У локальному Compose працює один worker. Сценарій моделює два процеси, що одночасно опитують одну чергу PostgreSQL. Щоб зберегти цілісність, не можна двічі виконати ефект обробки того самого job, а збій worker не повинен втратити завдання.
 
 **Патерни:** *competing consumers*, `SELECT ... FOR UPDATE SKIP LOCKED`, *job lease*, ідемпотентний запис результатів, *bounded retries*.
 

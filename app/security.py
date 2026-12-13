@@ -24,6 +24,8 @@ from .errors import Problem
 
 router = APIRouter()
 ROLE_ORDER = {'VIEWER':1,'EDITOR':2,'OWNER':3}
+SESSION_IDLE_TIMEOUT = timedelta(minutes=30)
+IDENTITY_REFRESH_INTERVAL = timedelta(seconds=240)
 
 
 def now():
@@ -301,44 +303,97 @@ def callback(request: Request, state: str='', code: str=''):
     return response
 
 
+def _active_session(conn, session_hash, *, lock=False):
+    query = '''SELECT s.*, u.status,
+                      s.identity_checked_at >= clock_timestamp() - %s AS identity_fresh
+               FROM sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.id_hash = %s'''
+    if lock:
+        query += ' FOR UPDATE OF s'
+    session = conn.execute(query, (IDENTITY_REFRESH_INTERVAL, session_hash)).fetchone()
+    current = now()
+    if (not session or session['revoked_at'] or session['expires_at'] <= current
+            or session['last_seen_at'] < current - SESSION_IDLE_TIMEOUT or session['status'] != 'ACTIVE'):
+        raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.')
+    return session
+
+
+def _refresh_session(conn, session_hash, session):
+    if not session['refresh_token_encrypted']:
+        raise Problem(401,'UNAUTHENTICATED','Corporate identity needs to be verified again.')
+    try:
+        refresh_token = cipher().decrypt(session['refresh_token_encrypted'].encode()).decode()
+    except InvalidToken:
+        raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.') from None
+    meta = oidc_metadata()
+    tokens = token_request(meta,dict(grant_type='refresh_token',refresh_token=refresh_token))
+    claims = verify_token(meta,tokens.get('id_token',''))
+    sync_identity(conn,claims,session['user_id'])
+    encrypted = cipher().encrypt(tokens['refresh_token'].encode()).decode() if tokens.get('refresh_token') else session['refresh_token_encrypted']
+    conn.execute('UPDATE sessions SET identity_checked_at=clock_timestamp(),refresh_token_encrypted=%s WHERE id_hash=%s',
+                 (encrypted, session_hash))
+
+
+def _record_session_request(conn, session_hash):
+    # Commit activity and rate accounting together after checking session and identity freshness.
+    return conn.execute('''WITH touched_session AS (
+        UPDATE sessions s SET last_seen_at = clock_timestamp()
+        FROM users u
+        WHERE s.id_hash = %s AND u.id = s.user_id AND u.status = 'ACTIVE'
+          AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()
+          AND s.last_seen_at >= clock_timestamp() - %s
+          AND s.identity_checked_at >= clock_timestamp() - %s
+        RETURNING s.user_id, s.csrf_token, u.email, u.display_name, u.security_admin
+    ), request_rate AS (
+        INSERT INTO rate_limits (bucket, window_start, hits)
+        SELECT user_id::text, date_trunc('minute', clock_timestamp()), 1 FROM touched_session
+        ON CONFLICT (bucket) DO UPDATE SET
+            hits = CASE WHEN rate_limits.window_start >= EXCLUDED.window_start
+                       THEN rate_limits.hits + 1 ELSE 1 END,
+            window_start = GREATEST(rate_limits.window_start, EXCLUDED.window_start)
+        RETURNING hits
+    )
+    SELECT touched_session.*, request_rate.hits FROM touched_session CROSS JOIN request_rate''',
+        (session_hash, SESSION_IDLE_TIMEOUT, IDENTITY_REFRESH_INTERVAL)).fetchone()
+
+
+def _check_csrf(request, session):
+    origin = request.headers.get('origin')
+    if origin and origin != settings.app_origin:
+        raise Problem(403,'ACCESS_DENIED','Request origin is not allowed.')
+    supplied = request.headers.get('X-CSRF-Token','')
+    if not supplied:
+        raise Problem(400,'BAD_REQUEST','The X-CSRF-Token header is required.')
+    if not hmac.compare_digest(supplied,session['csrf_token']):
+        raise Problem(403,'ACCESS_DENIED','A valid CSRF token is required.')
+
+
 def get_actor(request: Request):
     raw = request.cookies.get(settings.cookie_name)
     if not raw:
         raise Problem(401,'UNAUTHENTICATED','Sign in with your corporate account.')
-    with connection() as conn:
-        session = conn.execute('''SELECT s.*,u.email,u.display_name,u.security_admin,u.status FROM sessions s
-                   JOIN users u ON u.id=s.user_id WHERE s.id_hash=%s FOR UPDATE OF s''',(digest(raw),)).fetchone()
-        if not session or session['revoked_at'] or session['expires_at']<=now() or session['last_seen_at']<now()-timedelta(minutes=30) or session['status']!='ACTIVE':
-            raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.')
-        request.state.actor_id=session['user_id']
-        if request.method not in ('GET','HEAD','OPTIONS'):
-            origin = request.headers.get('origin')
-            if origin and origin != settings.app_origin:
-                raise Problem(403,'ACCESS_DENIED','Request origin is not allowed.')
-            supplied = request.headers.get('X-CSRF-Token','')
-            if not supplied:
-                raise Problem(400,'BAD_REQUEST','The X-CSRF-Token header is required.')
-            if not hmac.compare_digest(supplied,session['csrf_token']):
-                raise Problem(403,'ACCESS_DENIED','A valid CSRF token is required.')
-        if session['identity_checked_at']<now()-timedelta(seconds=240):
-            if not session['refresh_token_encrypted']:
-                raise Problem(401,'UNAUTHENTICATED','Corporate identity needs to be verified again.')
-            try:
-                refresh_token = cipher().decrypt(session['refresh_token_encrypted'].encode()).decode()
-            except InvalidToken:
-                raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.') from None
-            meta = oidc_metadata()
-            tokens = token_request(meta,dict(grant_type='refresh_token',refresh_token=refresh_token))
-            claims = verify_token(meta,tokens.get('id_token',''))
-            sync_identity(conn,claims,session['user_id'])
-            encrypted = cipher().encrypt(tokens['refresh_token'].encode()).decode() if tokens.get('refresh_token') else session['refresh_token_encrypted']
-            conn.execute('UPDATE sessions SET identity_checked_at=now(),refresh_token_encrypted=%s WHERE id_hash=%s',(encrypted,digest(raw)))
-        conn.execute('UPDATE sessions SET last_seen_at=now() WHERE id_hash=%s',(digest(raw),))
-        rate = conn.execute('''INSERT INTO rate_limits(bucket,window_start,hits) VALUES (%s,date_trunc('minute',now()),1)
-            ON CONFLICT(bucket) DO UPDATE SET hits=CASE WHEN rate_limits.window_start=date_trunc('minute',now())
-             THEN rate_limits.hits+1 ELSE 1 END,window_start=date_trunc('minute',now()) RETURNING hits''',(str(session['user_id']),)).fetchone()['hits']
-        actor = Actor(session['user_id'],session['email'],session['display_name'],session['security_admin'],session['csrf_token'])
-    if rate>settings.rate_limit:
+    session_hash = digest(raw)
+    read_only = request.method in ('GET', 'HEAD', 'OPTIONS')
+    with connection(autocommit=True) as conn:
+        accepted = _record_session_request(conn, session_hash) if read_only else None
+        if accepted is None:
+            session = _active_session(conn, session_hash)
+            request.state.actor_id = session['user_id']
+            if not read_only:
+                _check_csrf(request, session)
+                if session['identity_fresh']:
+                    accepted = _record_session_request(conn, session_hash)
+        if accepted is None:
+            # Refresh token rotation requires exclusive access and a second freshness check.
+            with conn.transaction():
+                session = _active_session(conn, session_hash, lock=True)
+                if not session['identity_fresh']:
+                    _refresh_session(conn, session_hash, session)
+                accepted = _record_session_request(conn, session_hash)
+                if accepted is None:
+                    raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.')
+    request.state.actor_id = accepted['user_id']
+    if accepted['hits'] > settings.rate_limit:
         raise Problem(429,'RATE_LIMITED','Too many requests. Please try again shortly.')
-    request.state.actor_id = actor.id
-    return actor
+    return Actor(accepted['user_id'],accepted['email'],accepted['display_name'],
+                 accepted['security_admin'],accepted['csrf_token'])

@@ -110,6 +110,7 @@ services:
       postgres: {condition: service_healthy}
   api:
     <<: *app
+    cpus: 3.0
     environment:
       <<: *app-environment
       DB_POOL_SIZE: "8"

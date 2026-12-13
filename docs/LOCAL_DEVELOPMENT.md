@@ -27,7 +27,7 @@ password. The local identity provider has these accounts:
 
 Passwords, OIDC client credentials, application encryption keys, and database
 credentials are generated locally and excluded from Git. Re-running setup
-preserves them. Demo memberships are seeded once; restarting does not restore
+preserves them. FileFlow seeds test memberships once. Restarting does not restore
 revoked grants. Dex uses real Authorization Code + PKCE; there is no application
 login bypass or password endpoint.
 
@@ -41,7 +41,7 @@ ssh -L 8080:127.0.0.1:8080 -L 9000:127.0.0.1:9000 user@your-development-host
 This local profile deliberately uses loopback HTTP and an HttpOnly,
 SameSite=Lax session cookie. A non-loopback deployment needs HTTPS for the app,
 IdP and storage, `COOKIE_SECURE=true`, consistent public origins, and a real
-corporate IdP. Do not expose the local demo credentials or HTTP ports publicly.
+corporate IdP. Do not expose the local test credentials or HTTP ports publicly.
 
 Live database and object volumes use the host filesystem without application
 managed disk encryption or MinIO KMS. Recovery archives are encrypted separately.
@@ -71,9 +71,10 @@ official MinIO source at commit
 several minutes. Go builds one package at a time with a 2 GiB memory target.
 ClamAV's first start downloads signatures and waits for the scanner to be ready.
 
+Compose gives the API 3 CPUs and the worker 1 CPU.
 The API and worker each have a 384 MiB cap; storage 512 MiB; PostgreSQL 384 MiB;
-ClamAV 2.25 GiB; Dex 128 MiB; proxy 64 MiB. Pools are bounded (API eight database
-connections, worker four). The worker processes one job at a time and streams
+ClamAV 2.25 GiB; Dex 128 MiB; proxy 64 MiB. Pools are bounded. The API opens eight database connections before serving
+requests, and the worker pool grows to four. The worker processes one job at a time and streams
 file bytes in small buffers. Browser hashing runs incrementally in a worker,
 and at most four 8 MiB parts upload concurrently.
 
@@ -112,8 +113,8 @@ those monitoring services.
 
 ## Implemented behavior
 
-- All 29 documented REST operations, plus authenticated directory, direct-grant
-  discovery, administrator job management and analytics helpers.
+- The [OpenAPI contract](FileFlow_OpenAPI.yaml) covers all 35 REST operations under
+  `/api/v1`, including the user directory, direct grants, admin views, job retries and analytics.
 - Server-side OIDC sessions, CSRF protection, effective workspace/group/file
   permissions, private filename search, and append-only audit records. The
   application database role cannot rewrite or truncate audit history.
@@ -208,19 +209,43 @@ dependencies and the worker's most recent successful database heartbeat.
 
 # Explicit capacity checks, outside the default test suite:
 .venv/bin/python tests/metadata_load.py
+.venv/bin/python tests/metadata_load.py --mixed
 .venv/bin/python tests/large_upload.py
 ```
 
 Tests use real OIDC, PostgreSQL, S3 and ClamAV. Browser tests cover desktop and
-mobile flows. Worker fault tests temporarily stop the worker and restore it in
-fixture teardown; run them when no one is using the local demo. Test files and
-audit entries are synthetic. The app's actual rate limiter remains enabled.
+mobile flows. By default, the browser suite checks the shared accounts' request
+counts through Compose and waits for the next server minute if any account has
+used at least a third of its limit. Setting `FILEFLOW_TEST_ORIGIN` skips this
+local database check. The target must have matching demo accounts and credentials.
+The app's rate limiter remains enabled.
+
+Worker fault tests temporarily stop the worker and restart it during fixture
+teardown. Run them when no one is using the local
+instance. Test files and audit entries are synthetic.
 
 The test helpers validate responses against `docs/FileFlow_OpenAPI.yaml` and
 record exercised operations in `.local/api-coverage.json`. Screenshots, backup
 reports and local measurement results are kept in `.local` or `test-results`,
 outside Git. The SRS availability, disaster recovery and full-capacity figures
-are targets, not production guarantees proven by this local demonstration.
+are targets that require separate verification in the intended environment.
+
+### Metadata load
+
+The default run sends 50 browse requests through two accounts on the running
+stack. The `--mixed` run requires the standard local configuration and images
+from `scripts/start.sh`, Compose with `!override` support and a free loopback
+port 18080. It starts a separate Compose project with temporary Dex, database
+and storage data. The main stack can stay stopped.
+
+Each of 50 distinct viewers signs in through Dex before timing starts. A barrier
+releases 25 browse and 25 filename search requests together. Both routes must
+return all 25 synthetic metadata records. The script checks for 50 successful
+responses and a p95 of at most 700 ms, then removes the temporary stack and
+volumes. See `.local/metadata-load.json` and `.local/metadata-load-mixed.json`
+for the respective reports.
+
+### File size
 
 The maximum-size check streams real bytes through storage, checksum verification,
 ClamAV and download, then removes its own fixture. It needs several minutes and

@@ -589,7 +589,12 @@ async function renderAnalytics() {
       return el('article', { class: 'panel metric-card' }, el('div', { class: 'metric-label' }, metric.label), el('div', { class: `metric-value ${metric.value === null || metric.value === undefined ? 'missing' : ''}` }, value, unit && el('span', {}, unit)), el('p', { class: 'muted small' }, `${metric.id} · ${metric.status || 'observed'}${metric.sampleSize !== undefined && metric.sampleSize !== null ? ` · ${metric.sampleSize} samples` : ''}`));
     }));
     function funnel(title, dataPoints, rows) {
-      return el('section', { class: 'panel admin-card' }, el('h2', {}, title), el('div', { class: 'funnel' }, rows.map(([key, label]) => el('div', { class: 'funnel-row' }, el('span', {}, label), el('strong', {}, dataPoints?.[key] === null || dataPoints?.[key] === undefined ? '—' : Number(dataPoints[key]).toLocaleString())))), el('p', { class: 'muted small' }, `Mature: ${dataPoints?.mature ?? '—'} · Provisional: ${dataPoints?.provisional ?? '—'}`));
+      const formatCount = count => count == null ? '—' : Number(count).toLocaleString();
+      const steps = rows.map(([key, label]) => el('div', { class: 'funnel-row' },
+        el('span', {}, label), el('strong', {}, formatCount(dataPoints?.matureSteps?.[key]))));
+      const cohort = `Completed observation windows ${formatCount(dataPoints?.mature)} · Still open ${formatCount(dataPoints?.provisional)}`;
+      return el('section', { class: 'panel admin-card' }, el('h2', {}, title),
+        el('p', { class: 'muted small' }, cohort), el('div', { class: 'funnel' }, steps));
     }
     body.replaceChildren(el('div', { class: 'info-strip' }, icon('clock'), el('div', {}, `${date(data.period?.start)} – ${date(data.period?.end)} · ${data.period?.timezone || 'Europe/Kyiv'}`, el('div', { class: 'small' }, `Updated ${date(data.updatedAt)}. Download links issued measure access requests, not completed downloads.`))), ...notes.map(note => el('p', { class: 'callout' }, note)), metrics, el('div', { class: 'admin-grid analytics-funnels' }, funnel('From upload to access', data.funnels?.upload, [['initiated', 'Upload initiated'], ['committed', 'Version committed'], ['ready', 'Passed verification'], ['linkIssued', 'Download link issued']]), funnel('From sharing to access', data.funnels?.sharing, [['created', 'Share link created'], ['attempted', 'Access attempted'], ['resolved', 'Access granted']])));
   }

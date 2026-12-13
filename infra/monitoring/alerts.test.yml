@@ -1,0 +1,55 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_readonly{device="data",mountpoint="/data",fstype="ext4"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_size_bytes{device="data",mountpoint="/data",fstype="ext4"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_avail_bytes{device="data",mountpoint="/data",fstype="ext4"}'
+        values: '19+0x10'
+      - series: 'node_filesystem_readonly{device="inodes",mountpoint="/files",fstype="ext4"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_files{device="inodes",mountpoint="/files",fstype="ext4"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_files_free{device="inodes",mountpoint="/files",fstype="ext4"}'
+        values: '19+0x10'
+      - series: 'node_filesystem_readonly{device="image",mountpoint="/system",fstype="ext4"}'
+        values: '1+0x10'
+      - series: 'node_filesystem_size_bytes{device="image",mountpoint="/system",fstype="ext4"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_avail_bytes{device="image",mountpoint="/system",fstype="ext4"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_files{device="image",mountpoint="/system",fstype="ext4"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_files_free{device="image",mountpoint="/system",fstype="ext4"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_readonly{device="tmpfs",mountpoint="/run",fstype="tmpfs"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_files{device="tmpfs",mountpoint="/run",fstype="tmpfs"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_files_free{device="tmpfs",mountpoint="/run",fstype="tmpfs"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_readonly{device="boundary",mountpoint="/boundary",fstype="ext4"}'
+        values: '0+0x10'
+      - series: 'node_filesystem_size_bytes{device="boundary",mountpoint="/boundary",fstype="ext4"}'
+        values: '100+0x10'
+      - series: 'node_filesystem_avail_bytes{device="boundary",mountpoint="/boundary",fstype="ext4"}'
+        values: '20+0x10'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: A06DiskPressure
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: A06DiskPressure
+        exp_alerts:
+          - exp_labels: {device: data, mountpoint: /data, fstype: ext4, severity: warning}
+            exp_annotations:
+              summary: Persistent storage is filling up
+              action: Inspect retention and confirmed orphan cleanup; never delete committed objects manually.
+          - exp_labels: {device: inodes, mountpoint: /files, fstype: ext4, severity: warning}
+            exp_annotations:
+              summary: Persistent storage is filling up
+              action: Inspect retention and confirmed orphan cleanup; never delete committed objects manually.
