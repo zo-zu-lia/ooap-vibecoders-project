@@ -50,37 +50,40 @@ def test_analytics_access_and_incomplete_observation_windows(accounts):
 @pytest.mark.integration
 def test_upload_and_share_activity_use_source_workspace(accounts):
     owner, recipient = accounts['owner'], accounts['finance']
-    file_id = owner.upload()['fileId']
+    upload = owner.upload()
+    file_id = upload['fileId']
     share = owner.post(f'/files/{file_id}/share-links', expected=201,
                        json={'recipientUserId':recipient.me['id'], 'expiresInHours':1})
     try:
         recipient.post('/share-links/resolve', json={'token':share['url'].split('#share=',1)[1]})
-        counts = database_check(f"""
-import json, time
-from app.analytics import summarize
+        activity = database_check(f"""
+import hashlib, hmac, json, time
+from app.config import settings
 from app.db import connection
 with connection(autocommit=True) as conn:
-    # Isolate the upload from share creation. Both actions use the same owner,
-    # so a single distinct-actor count would hide a missing upload event.
-    times = conn.execute('''SELECT u.created_at AS started, s.created_at AS shared,
-        a.created_at AS resolved FROM upload_sessions u
-        JOIN share_links s ON s.file_id=u.file_id
-        JOIN audit_events a ON a.target_id=u.file_id AND a.action='SHARE_RESOLVED'
-        WHERE s.id=%s''', ('{share['id']}',)).fetchone()
+    # Both routes have no file or upload ID in their path. Match their exact
+    # request IDs even if the analytics queue drains after share creation.
+    audits = conn.execute('''SELECT action, actor_id, request_id FROM audit_events
+        WHERE (action='UPLOAD_INITIATED' AND target_id=%s)
+           OR (action='SHARE_RESOLVED' AND target_id=%s)''',
+        ('{upload['uploadId']}', '{file_id}')).fetchall()
+    actions = {{}}
+    for row in audits:
+        actor = hmac.new(settings.app_secret.encode(), ('analytics:' + str(row['actor_id'])).encode(),
+                         hashlib.sha256).hexdigest()
+        key = f"activity.authorized:{{actor}}:None:{{row['request_id']}}"
+        actions[hashlib.sha256(key.encode()).hexdigest()] = row['action']
     deadline = time.monotonic() + 5
     while True:
-        end = conn.execute('SELECT now() AS t').fetchone()['t']
-        def active(start, stop, scope):
-            return summarize(conn,start,stop,scope)['metrics'][0]['value']
-        counts = [active(times['started'],times['shared'],'{WORKSPACE}'),
-                  active(times['resolved'],end,'{WORKSPACE}'),
-                  active(times['started'],end,'{FINANCE}')]
-        if counts == [1,1,0] or time.monotonic() >= deadline:
+        events = conn.execute('''SELECT operation_key, workspace_id FROM analytics_events
+            WHERE event_name='activity.authorized' AND result='SUCCESS'
+              AND operation_key = ANY(%s)''', (list(actions),)).fetchall()
+        if len(events) == len(actions) or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    print(json.dumps(counts))
+    print(json.dumps({{actions[e['operation_key']]: e['workspace_id'] for e in events}}, default=str))
 """)
-        assert counts == [1, 1, 0]
+        assert activity == {'UPLOAD_INITIATED': WORKSPACE, 'SHARE_RESOLVED': WORKSPACE}
     finally:
         owner.request('DELETE', f'/share-links/{share["id"]}', expected=204)
         owner.request('DELETE', f'/files/{file_id}', expected=204)

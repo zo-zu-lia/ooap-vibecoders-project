@@ -209,15 +209,19 @@ dependencies and the worker's most recent successful database heartbeat.
 
 # Explicit capacity checks, outside the default test suite:
 .venv/bin/python tests/metadata_load.py
+.venv/bin/python tests/metadata_load.py --mixed
 .venv/bin/python tests/large_upload.py
 ```
 
 Tests use real OIDC, PostgreSQL, S3 and ClamAV. Browser tests cover desktop and
-mobile flows. They check the shared test accounts' request counts through
-Compose before starting Chromium. If any account has used at least a third of
-its minute limit, the suite waits for the next server minute. The app's rate
-limiter remains enabled. Worker fault tests temporarily stop the worker and
-restart it during fixture teardown. Run them when no one is using the local
+mobile flows. By default, the browser suite checks the shared accounts' request
+counts through Compose and waits for the next server minute if any account has
+used at least a third of its limit. Setting `FILEFLOW_TEST_ORIGIN` skips this
+local database check. The target must have matching demo accounts and credentials.
+The app's rate limiter remains enabled.
+
+Worker fault tests temporarily stop the worker and restart it during fixture
+teardown. Run them when no one is using the local
 instance. Test files and audit entries are synthetic.
 
 The test helpers validate responses against `docs/FileFlow_OpenAPI.yaml` and
@@ -225,6 +229,23 @@ record exercised operations in `.local/api-coverage.json`. Screenshots, backup
 reports and local measurement results are kept in `.local` or `test-results`,
 outside Git. The SRS availability, disaster recovery and full-capacity figures
 are targets that require separate verification in the intended environment.
+
+### Metadata load
+
+The default run sends 50 browse requests through two accounts on the running
+stack. The `--mixed` run requires the standard local configuration and images
+from `scripts/start.sh`, Compose with `!override` support and a free loopback
+port 18080. It starts a separate Compose project with temporary Dex, database
+and storage data. The main stack can stay stopped.
+
+Each of 50 distinct viewers signs in through Dex before timing starts. A barrier
+releases 25 browse and 25 filename search requests together. Both routes must
+return all 25 synthetic metadata records. The script checks for 50 successful
+responses and a p95 of at most 700 ms, then removes the temporary stack and
+volumes. See `.local/metadata-load.json` and `.local/metadata-load-mixed.json`
+for the respective reports.
+
+### File size
 
 The maximum-size check streams real bytes through storage, checksum verification,
 ClamAV and download, then removes its own fixture. It needs several minutes and

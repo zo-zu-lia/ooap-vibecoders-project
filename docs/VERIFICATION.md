@@ -161,6 +161,13 @@ with viewer access, one request each, split evenly between browse and search.
 All 50 succeeded with p95 of 225.87 ms. Both measurements cover short local
 bursts and exclude sign-in time.
 
+The [repeatable metadata checks](LOCAL_DEVELOPMENT.md#metadata-load) also
+passed on 2026-12-12. The default run returned 50 successful browse responses
+with p95 of **377.44 ms**. Running `.venv/bin/python tests/metadata_load.py --mixed`
+in an isolated project returned **50 of 50** successful responses with p95 of
+**266.81 ms**. Each of the 50 viewers made one timed request. All 25 browse
+and 25 search responses contained the 25 synthetic records.
+
 The maximum supported file (2,147,483,645 bytes in 256 parts) passed the
 ClamAV scan on the first attempt. The streamed download matched the original
 size and SHA-256. The worker purged the test file. This run took 270.97 seconds.

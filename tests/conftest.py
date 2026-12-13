@@ -76,8 +76,8 @@ class Form(HTMLParser):
 
 
 class API:
-    def __init__(self, role):
-        self.client = httpx.Client(base_url=ORIGIN, follow_redirects=True, timeout=35)
+    def __init__(self, role, *, origin=ORIGIN):
+        self.client = httpx.Client(base_url=origin, follow_redirects=True, timeout=35)
         page = self.client.get('/auth/login')
         form = Form()
         form.feed(page.text)
@@ -87,7 +87,7 @@ class API:
         response = self.client.post(urljoin(str(page.url), form.action), data=form.fields)
         assert response.status_code == 200, f'OIDC login failed: {response.status_code}'
         self.me = self.get('/me')
-        self.client.headers.update({'X-CSRF-Token': self.me['csrfToken'], 'Origin': ORIGIN})
+        self.client.headers.update({'X-CSRF-Token': self.me['csrfToken'], 'Origin': origin})
 
     def request(self, method, route, *, expected=200, key=None, **kwargs):
         headers = kwargs.pop('headers', {})

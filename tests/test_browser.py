@@ -4,6 +4,7 @@ Run after `docker compose up -d` with Chromium installed by Playwright.
 No browser session, API response, checksum, or storage upload is mocked.
 """
 import json
+import os
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -16,8 +17,7 @@ from conftest import ORIGIN, ROOT, database_check
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(scope='module')
-def browser():
+def wait_for_local_rate_limit():
     # API and browser tests share demo accounts. Start with enough room for
     # the whole journey, including actions that cannot safely be retried.
     wait_seconds = database_check("""
@@ -34,6 +34,13 @@ with connection() as conn:
 """)
     if wait_seconds:
         time.sleep(wait_seconds)
+
+
+@pytest.fixture(scope='module')
+def browser():
+    # An explicit test origin may have no connection to the local Compose stack.
+    if 'FILEFLOW_TEST_ORIGIN' not in os.environ:
+        wait_for_local_rate_limit()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=['--disable-dev-shm-usage'])
         yield browser
