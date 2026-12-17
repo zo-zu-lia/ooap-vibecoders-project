@@ -2,7 +2,7 @@
 
 [← До вступу та змісту](../FileFlow_SRS.md)
 
-Для локального запуску FileFlow використовує Docker Compose. Цільова архітектура корпоративного розгортання передбачає одну віртуальну машину Linux. Діаграми показують розміщення сервісів, мережеві межі, постійні томи та зовнішні залежності.
+Для локального запуску FileFlow використовує Docker Compose. Для першого корпоративного профілю обрано AWS Lightsail в Ірландії. Діаграми показують поточний локальний стек, вибрані ресурси AWS та наступний крок до HA.
 
 ## 1. Локальне розгортання
 
@@ -54,81 +54,83 @@ flowchart LR
 
 ## 2. Цільова топологія корпоративного розгортання
 
+Перший профіль використовує одну Linux VM в одній AZ регіону AWS Europe (Ireland), `eu-west-1`. Для сховища резервів і зовнішніх перевірок використовується окремий AWS-акаунт Operations у Europe (Frankfurt), `eu-central-1`.
+
 ```mermaid
 flowchart TB
-    U["Працівник: браузер"]
-    DEV["Розробник: VS Code / SSH"]
-    DNS["DNS: app і storage hostnames"]
-    IDP["Зовнішній корпоративний IdP / OIDC"]
-    REG["Git repository + container registry"]
-    EXT["Незалежний HTTPS probe / notification receiver"]
-    BACK[("Зовнішнє зашифроване backup storage")]
-    subgraph CLOUD["Один регіон / одна зона провайдера"]
-        FW["Cloud firewall: 443 public, 22 restricted"]
-        subgraph VM["Linux VM: 4 vCPU, 8 GiB RAM, 160 GB SSD"]
-            SSH["Приватний доступ до Linux host"]
-            P["Reverse proxy: TLS, SPA, app/storage routing"]
-            subgraph APP["Compose app network"]
-                API["API / BFF container"]
-                W["Worker container: scan, purge, cleanup"]
-                AV["AV container: no public listener"]
+    U["Працівник / браузер"]
+    DNS["Route 53: дві DNS-зони"]
+    IDP["Корпоративний IdP / OIDC"]
+    REG["Amazon ECR: release digests"]
+    BS["Better Stack: receiver, heartbeat, чергування"]
+    subgraph AWS["AWS: основний акаунт, eu-west-1"]
+        subgraph AZ["Одна Availability Zone"]
+            FW["Lightsail firewall і static IPv4"]
+            subgraph VM["Lightsail VM: 4 vCPU, 8 GB RAM"]
+                P["nginx TLS edge: app і storage virtual hosts"]
+                API["API / BFF та SPA"]
+                W["Worker + ClamAV / freshclam"]
+                PG[("PostgreSQL")]
+                OBJ[("MinIO: приватний bucket")]
+                MON["Prometheus / Alertmanager"]
+                BK["systemd / backup.py"]
             end
-            subgraph DATA["Compose private data network"]
-                PG[("PostgreSQL container")]
-                S3[("S3-compatible container")]
-            end
-            subgraph OPS["Compose management network"]
-                MON["Prometheus + Alertmanager + опційний Grafana"]
-                NODE["Host exporter"]
-                BK["Scheduled backup process"]
-            end
-            DISK[("Persistent SSD volumes: DB, objects, metrics")]
+            DBV[("Lightsail SSD: pgdata, 30 GB")]
+            OV[("Lightsail SSD: objects, metrics, staging, 240 GB")]
         end
     end
-    U -->|"DNS lookup"| DNS
-    U -->|"HTTPS 443"| FW
-    DEV -->|"SSH 22: key + allowlist or VPN"| FW
+    subgraph OPS["AWS: окремий акаунт Operations, eu-central-1"]
+        CW["CloudWatch Synthetics і SLO alarms"]
+        EV["EventBridge / Lambda: закриття хвилинних слотів"]
+        SNS["SNS: firing / resolved"]
+        BACK[("Amazon S3: recovery sets та журнал DR")]
+        SECRET["Secrets Manager: ключ і конфігурація restore"]
+    end
+    U --> DNS
+    DNS --> FW
+    U -->|"HTTPS app і signed storage GET/PUT"| FW
     FW --> P
-    FW -->|"SSH"| SSH
-    P -->|"app host /api"| API
-    P -->|"storage host signed GET/PUT"| S3
-    API <-->|"SQL"| PG
-    W <-->|"jobs / results"| PG
-    W <-->|"stream / delete"| S3
-    W <-->|"scan"| AV
-    API <-->|"storage control API"| S3
+    P -->|"app host"| API
+    P -->|"окремий storage domain"| OBJ
     API <-->|"OIDC HTTPS"| IDP
-    U <-->|"SSO redirect"| IDP
-    REG -->|"pull immutable images"| VM
-    PG --- DISK
-    S3 --- DISK
-    MON --- DISK
-    MON -.->|"API metrics і агрегати DB"| API
-    MON -.->|"CPU, RAM, disk та backup age"| NODE
-    EXT -->|"HTTPS probe"| FW
-    MON -->|"alert notifications / heartbeat"| EXT
-    BK -->|"snapshot + manifest"| PG
-    BK -->|"copy referenced objects"| S3
-    BK -->|"encrypted recovery set"| BACK
+    API <-->|"SQL"| PG
+    API <-->|"S3 control API"| OBJ
+    W <-->|"jobs / results"| PG
+    W <-->|"stream / delete"| OBJ
+    PG --- DBV
+    OBJ --- OV
+    MON --- OV
+    REG -->|"pull за digest"| VM
+    MON -.->|"scrape через приватну мережу"| API
+    MON -->|"alerts і watchdog"| BS
+    CW -->|"HTTPS probes app і storage"| FW
+    CW --> EV
+    EV -->|"метрика завершеного слота"| CW
+    CW --> SNS
+    SNS -->|"HTTPS"| BS
+    BK -->|"pg_dump"| PG
+    BK -->|"copy referenced objects"| OBJ
+    BK -->|"зашифрований recovery set"| BACK
+    SECRET -.->|"роль відновлення"| BK
 ```
 
-Прямокутники показують процеси й вузли, циліндри — персистентні дані, вкладені області — мережеві та адміністративні межі. Суцільні лінії показують робочий трафік, пунктирні — спостережуваність. TLS edge маршрутизує `app` та `storage` за hostname, зберігає підписаний Host і передає S3-трафік потоково. Цільові мережі, корпоративний IdP, off-host backup і зовнішні сповіщення потребують налаштування середовища.
+Прямокутники позначають сервіси й процеси, циліндри — персистентні ресурси, вкладені області — зони та адміністративні межі. Обидва HTTPS hostnames ведуть на static IPv4. nginx передає підписаний Host і байти потоково. Storage розміщують на окремому реєстровому домені за вимогами T13, наприклад `app.fileflow.example` та `objects.fileflow-content.example`. Зовнішній probe, backup і маршрути сповіщень налаштовують перед допуском корпоративного трафіку. [Lightsail bundles](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-bundles.html) · [ClamAV signature management](https://docs.clamav.net/manual/Usage/SignatureManagement.html).
 
 ## 3. Каталог ресурсів і персистентність
 
 | Ресурс / тип | Локальний профіль | Цільова роль і наслідок відмови |
 |---|---|---|
-| Linux VM / compute | Один хост із Docker Engine | 4 vCPU / 8 GiB як старт. Втрата хоста зупиняє локальні контейнери. |
-| SSD / block storage | Named volumes `pgdata`, `objects`, `avdata`; опційно `metrics` | Орієнтир 160 GB; зашифрований persistent disk. Off-host копія потрібна при втраті диска. |
+| Linux VM / compute | Один хост із Docker Engine | Lightsail Compute-optimized Xlarge-8GB Linux з public IPv4: 4 vCPU, 8 GB RAM, системний SSD 320 GB, static IPv4. Втрата VM зупиняє контейнери. |
+| SSD / block storage | Named volumes `pgdata`, `objects`, `avdata`; опційно `metrics` | Зашифровані Lightsail attached SSD 30 GB для PostgreSQL і 240 GB для MinIO, метрик і staging. Окремий том PostgreSQL із власними A06 порогами. |
 | Reverse proxy / ingress | nginx, host loopback 8080 | DNS і TLS 1.2+ для app/storage. Виявлення відмови зовнішнім HTTPS probe. |
 | API, worker, migrate / compute | Спільний image, різні процеси. Міграція чекає PostgreSQL; API й worker чекають її завершення | API обслуговує SSO/ACL/метадані; worker виконує SCAN/COMPLETE/CLEANUP/PURGE. Jobs переживають restart. |
 | PostgreSQL / database | Том `pgdata`, окрема міграційна роль, API/worker з прикладною роллю | Єдиний primary; відмова блокує транзакції. Ціль — розділені service roles. |
 | MinIO / object storage | Том `objects`, приватний bucket, loopback 9000 | Приватні об’єкти та signed GET/PUT. Цільові credentials обмежені обов’язками сервісів. |
 | ClamAV / scanner | Том `avdata` для сигнатур, TCP 3310 лише всередині Compose | Недоступність залишає новий вміст у карантині. Ціль — scanner network з обмеженим egress. |
 | Dex / identity | Тестові користувачі, `.local/dex.yaml` і `.local/dex-data` | Корпоративний OIDC замінює Dex. Перевірка свіжості ідентичності керує допуском під час відмови. |
-| Monitoring / management | Опційні Prometheus, Alertmanager, node-exporter і Blackbox; TSDB у `metrics` | Зовнішній probe і receiver бачать втрату хоста. За потреби можна підключити Grafana. |
-| Backup / recovery | systemd timer і `scripts/backup.py`; зашифровані архіви в `backups/` | Off-host storage та окремо захищені ключі. Перевірка віку і restore. |
-| Git і registry / supply chain | Локальна збірка програмного образу; сторонні образи pinned у Compose | Registry із незмінними release digests; у разі відмови відкладається новий deploy. |
+| Monitoring / management | Опційні Prometheus, Alertmanager, node-exporter і Blackbox; TSDB у `metrics` | CloudWatch Synthetics у Frankfurt, Application Signals для SLO, SNS і Better Stack для інцидентів. Better Stack окремо приймає Alertmanager та heartbeat. |
+| Backup / recovery | systemd timer і `scripts/backup.py`; зашифровані архіви в `backups/` | Amazon S3 Standard з Block Public Access, versioning і lifecycle в акаунті Operations. AWS Secrets Manager окремо від bucket для копії ключа й конфігурації recovery. |
+| Git і registry / supply chain | Локальна збірка програмного образу; сторонні образи pinned у Compose | Amazon ECR з immutable tags і deploy за digest. У разі відмови відкладається новий deploy. |
 
 ## 4. Ресурсний бюджет
 
@@ -141,9 +143,25 @@ flowchart TB
 | Dex / nginx | 128 / 64 MiB |
 | Prometheus / Alertmanager / node-exporter / Blackbox | 256 / 64 / 64 / 48 MiB |
 
-Compose обмежує API до 3 vCPU, а worker до 1 vCPU. Ліміти сталих контейнерів разом із моніторингом становлять 4 592 MiB. Решта бюджету 8 GiB потрібна OS, Docker, кешу диска і збіркам. У цільовій конфігурації на SSD місткістю 160 GB передбачено 20 GB OS, 20 GB образи, 15 GB PostgreSQL, 60 GB об’єкти, 10 GB метрики й логи, 10 GB staging і 25 GB резерв. Локальним архівам потрібна окрема ємність відповідно до обсягу даних і кількості копій.
+Compose обмежує API до 3 vCPU, а worker до 1 vCPU. Ліміти сталих контейнерів разом із моніторингом становлять 4 592 MiB. Решта бюджету 8 GiB потрібна OS, Docker, кешу диска і збіркам. Системний SSD використовується для ОС, образів і відтворюваних кешів. На томі 30 GB розміщуються PostgreSQL і WAL. На томі 240 GB передбачено 60 GB для живих об’єктів, 10 GB для метрик і логів, 130 GB для тимчасових даних backup і 40 GB резерву. Перед допуском перевіряють фактичний максимум проміжних файлів backup на цільовому обсязі. Після перевірки зовнішньої копії локальний staging очищають. [Lightsail block storage](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-block-storage.html).
 
 Локально перевірено ліміт 20 сесій upload і граничний розмір файла. У короткому тесті 50 окремих користувачів одночасно виконали 25 запитів перегляду та 25 запитів пошуку. Усі запити успішні, p95 становив **225,87 мс** за цілі ≤700 мс. Час входу до виміру не входив. Тривале навантаження та роботу з 200 обліковими записами ще потрібно перевірити. [Вимірювання](../VERIFICATION.md#verification-on-2026-12-12).
+
+### Орієнтовна місячна вартість
+
+Розрахунок для 30 днів, без податків. Припущення включають 60 повних архівів із середнім розміром 50 GB, одну щохвилинну canary з окремими кроками API/storage і двох платних чергових. Ціни звіряють у вибраних регіонах перед створенням ресурсів.
+
+| Ресурс | Припущення | USD/міс. |
+|---|---|---:|
+| Lightsail VM | Compute-optimized Xlarge-8GB Linux, public IPv4 | 84,00 |
+| Lightsail SSD | (30 + 240) GB × $0,10/GB | 27,00 |
+| Amazon S3 Standard, Frankfurt | 60 × 50 GB × орієнтовно $0,025/GB за місяць | 75,00 |
+| CloudWatch Synthetics | 43 200 запусків × орієнтовно $0,0012 | 51,84 |
+| Better Stack | Два responders × $34 при помісячній оплаті | 68,00 |
+| Інші сервіси | Плановий резерв для DNS-зон, ECR, Secrets Manager, CloudWatch alarms/SLI, SNS і звичайних S3 запитів | 10,00 |
+| **Разом для планування** | **Близько $316/міс.** | **315,84** |
+
+Окремо оцінюють домени, корпоративний IdP, можливі витрати на міжрегіональну передачу, великий restore та версії об’єктів поза розрахованим обсягом. Місячну витрату S3 перераховують за фактичним середнім розміром набору. [AWS Lightsail Pricing](https://aws.amazon.com/lightsail/pricing/) · [S3 Pricing](https://aws.amazon.com/s3/pricing/) · [CloudWatch Pricing](https://aws.amazon.com/cloudwatch/pricing/) · [Better Stack Pricing](https://betterstack.com/pricing).
 
 ## 5. Мережа, порти та секрети корпоративного середовища
 
@@ -158,7 +176,7 @@ Compose обмежує API до 3 vCPU, а worker до 1 vCPU. Ліміти ст
 | Monitoring → metrics/exporters | Приватні management ports | `/metrics` не маршрутизується у public proxy. Grafana/Prometheus не доступні анонімно. |
 | Backup → зовнішнє storage | Вихідний HTTPS | Окремий ключ із мінімальними правами, окремі credentials для restore і видалення backup. |
 
-TLS URL storage має бути доступним браузеру: внутрішній hostname контейнера у signed URL не працює. Перевірка на іншому комп'ютері обов'язкова. API підписує конкретні method/key/part, bucket лишається приватним, адміністративна консоль storage не публікується.
+API підписує публічний HTTPS storage hostname і конкретні method/key/part. Storage edge приймає CORS лише від точного origin SPA та примусово встановлює заголовки для GET за T13. Bucket приватний, адміністративна консоль доступна через мережу управління. Signed PUT і GET перевіряють з іншої машини. [Модель загроз](./09-security-model.md#4-реєстр-загроз-і-mitigation-plan).
 
 Локальний `scripts/setup.py` створює приватну конфігурацію поза Git. Для корпоративного розгортання заплановано менеджер секретів та окремі права для API, фонового обробника й процесу відновлення. TLS і signed S3-запит перевіряють із браузера за публічним storage hostname. [Локальна процедура](../LOCAL_DEVELOPMENT.md).
 
@@ -178,7 +196,9 @@ TLS URL storage має бути доступним браузеру: внутр�
 
 Скрипт локального backup зупиняє API й worker на час узгодженого знімка, створює PostgreSQL dump та AES-GCM архів усіх об’єктів із checksum manifest. Після окремого встановлення таймер systemd запускає скрипт кожні 12 год. Строк зберігання архівів становить 30 діб. Успішне створення й перевірка оновлюють показник віку точки відновлення. [Backup script](../../scripts/backup.py) · [Backup timer](../../scripts/install-backup-timer.py).
 
-Для хостової аварії recovery sets, `.env` і конфігурацію IdP зберігають у захищених місцях поза VM, ключ архіву — окремо. Ізольований restore перевіряє всі об’єкти, checksum, DB references та анулювання сесій. Перед promotion звіряють події purge/revoke після snapshot. Цілі — RPO ≤24 год і RTO ≤8 год. [Процедура відновлення](./08-resiliency-model.md#5-disaster-recovery-і-межі-slo).
+У корпоративному профілі окрема роль записує зашифрований архів у bucket `fileflow-recovery` з versioning та 30-денним lifecycle в акаунті Operations. Роль завантаження має право запису лише в потрібний prefix, роль перевірки й відновлення має доступ на читання і ключ із Secrets Manager. Права видалення та зміни retention є окремими. Скрипт або wrapper публікує checksum, `snapshotAt` і маркер завершення після перевірки завантаженого об’єкта. A08 оцінює вік підтвердженої зовнішньої точки відновлення. Окремий append-only export audit із подіями revoke/purge зберігається в Operations.
+
+Щомісяця Operations завантажує набір в ізольоване середовище й виконує перевірку AES-GCM, checksum, DB references та анулювання сесій. Перед відкриттям доступу Security Admin звіряє події purge/revoke між snapshot та аварією й контролює застосування підтверджених змін. Вимірювані цілі від початку відмови становлять RPO ≤24 год і RTO ≤8 год. [Процедура DR](./08-resiliency-model.md#5-disaster-recovery-і-межі-slo).
 
 ## 8. Перевірка розгортання
 
@@ -187,4 +207,40 @@ TLS URL storage має бути доступним браузеру: внутр�
 3. Перевірити відновлення після перезапуску API/worker зі збереженням томів і після втрати VM з off-host recovery set.
 4. Зафіксувати build SHA, середовище та спостереження. Локальний прогін і межі перевірених NFR наведено в [звіті](../VERIFICATION.md).
 
-Оформлення мережевих меж, типів ресурсів і зовнішніх залежностей спирається на [приклади інфраструктурних діаграм Gliffy](https://www.gliffy.com/blog/aws-architecture-diagram-examples).
+## 9. Перехід до HA
+
+Після перевірки DR і вимірювання трафіку розгорнути AWS VPC у двох AZ. Application Load Balancer перевіряє readiness API. ECS/Fargate підтримує мінімум дві API tasks і дві worker tasks із розміщенням у різних AZ. Спільні сесії та черга залишаються в PostgreSQL. Workers використовують наявні lease і fencing, а connection budgets враховують кількість реплік.
+
+```mermaid
+flowchart LR
+    B["Браузер"]
+    A["ALB / ACM TLS"]
+    subgraph VPC["AWS VPC eu-west-1"]
+        subgraph ZA["AZ A"]
+            X["API task / Worker task"]
+            P[("RDS PostgreSQL primary")]
+        end
+        subgraph ZB["AZ B"]
+            Y["API task / Worker task"]
+            S[("RDS PostgreSQL synchronous standby")]
+        end
+    end
+    F[("Регіональний Amazon S3 Standard: live objects")]
+    C["CloudFront: signed GET, OAC, заголовки T13"]
+    O["Off-host backup і probes"]
+    B -->|"HTTPS app"| A
+    A -->|"readiness"| X
+    A -->|"readiness"| Y
+    X -->|"RDS writer endpoint"| P
+    Y -->|"RDS writer endpoint"| P
+    P -->|"Multi-AZ synchronous replication"| S
+    X <-->|"S3 service role"| F
+    Y <-->|"S3 service role"| F
+    B -->|"signed multipart PUT"| F
+    B <-->|"signed GET ≤60 с, окремий домен"| C
+    C -->|"origin access control"| F
+    P -.-> O
+    F -.-> O
+```
+
+Порядок міграції. Спершу перевірити IAM, sandboxed download і CORS у test bucket, потім перенести PostgreSQL у RDS Multi-AZ та об’єкти в S3 з перевіркою контрольних сум і відповідності object keys. Перед перемиканням призупинити записи й видачу нових PUT/GET, довести до кінця або скасувати відкриті multipart-сесії та звірити фінальну дельту. Після перемикання перевірити автоматичний failover RDS, повторний claim під час втрати worker, втрату AZ і NFR-02/NFR-10. Браузер передає частини через signed PUT до S3. Для скачування API видає CloudFront signed GET зі строком ≤60 с після чинної перевірки ACL/CLEAN. CloudFront з OAC читає приватні об’єкти й видає їх з окремого домену з вимкненим кешуванням та заголовками T13. Для браузера немає прямого дозволу читати S3. Перед promotion перевірити disposition, MIME, CSP, CORS і строк дії GET. Окремий резервний акаунт і probes залишаються частиною DR. [RDS Multi-AZ instance deployments](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html) · [CloudFront signed URLs](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-urls.html) · [Gliffy, приклад інфраструктурної діаграми](https://www.gliffy.com/blog/aws-architecture-diagram-examples).

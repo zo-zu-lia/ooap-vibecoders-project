@@ -50,6 +50,7 @@ erDiagram
         string name
         int latest_version_no
         string purge_state
+        datetime deleted_at
         datetime purge_at
         boolean legal_hold
     }
@@ -109,6 +110,7 @@ erDiagram
     USERS ||--o{ SESSIONS : opens
     USERS ||--o{ IDEMPOTENCY_RECORDS : invokes
     USERS o|--o{ AUDIT_EVENTS : initiates
+    WORKSPACES o|--o{ AUDIT_EVENTS : scopes
     UPLOAD_SESSIONS o|--o{ JOBS : schedules
     USERS {
         uuid id PK
@@ -136,6 +138,9 @@ erDiagram
     SESSIONS {
         string id_hash PK
         uuid user_id FK
+        string csrf_token
+        string refresh_token_encrypted
+        datetime last_seen_at
         datetime expires_at
         datetime revoked_at
     }
@@ -160,15 +165,17 @@ erDiagram
     AUDIT_EVENTS {
         uuid id PK
         uuid actor_id FK
+        uuid workspace_id FK "audit_workspace: 1-ша колонка"
         string action
         uuid target_id
         string result
         uuid request_id
-        datetime created_at
+        datetime created_at "audit_workspace: 2-га колонка"
+        string effect_key UK
     }
 ```
 
-На діаграмах наведено основні зв’язки; повний перелік FK є в SQL. `principals.kind=USER` використовує `user_id`, а `GROUP` — `idp_group_key`. `audit_events.actor_id=NULL` позначає системну подію. Поліморфні `target_id` у jobs та аудиті інтерпретуються за `kind` або `action`.
+На діаграмах наведено основні зв’язки; повний перелік FK є в SQL. `principals.kind=USER` використовує `user_id`, а `GROUP` — `idp_group_key`. `audit_events.actor_id=NULL` позначає системну подію. `workspace_id` в аудиті необов’язковий для глобальних дій. Позначки `audit_workspace` показують порядок полів складеного індексу `(workspace_id, created_at)`. Поліморфні `target_id` у jobs та аудиті інтерпретуються за `kind` або `action`.
 
 ## 3. Словник сутностей та обмеження
 
@@ -178,7 +185,7 @@ erDiagram
 | `principals` | Єдиний FK для користувача або групи; CHECK взаємовиключних `user_id`/`idp_group_key`, унікальна група в межах issuer. |
 | `principal_members` | Членство користувача в групі зі складеним первинним ключем. Вкладені групи не підтримуються. Синхронізація змінює ACL revision відповідних просторів. |
 | `memberships` | Роль `VIEWER/EDITOR/OWNER` у просторі; PK `(workspace_id, principal_id)`. Глобальна `SECURITY_ADMIN` не дає файлового гранту. |
-| `sessions` | Хеш session ID, CSRF, зашифрований refresh token, `last_seen_at`, `expires_at`, `revoked_at`; індекс за користувачем. |
+| `sessions` | Хеш session ID, `csrf_token`, необов’язковий `refresh_token_encrypted`, `last_seen_at`, `expires_at`, `revoked_at`; індекс за користувачем. |
 | `workspaces` | Політика й облік квоти; `used_bytes >= 0`, `reserved_bytes >= 0`, `retention_days` від 1 до 365. Зменшення квоти нижче зайнятого й зарезервованого обсягу відхиляється. |
 | `folders` | Дерево одного workspace; батько того самого workspace, цикли заборонені. Унікальна нормалізована назва серед дітей, з окремою перевіркою кореня. |
 | `files` | Логічний файл, номер останньої зарезервованої версії, `deleted_at`, `purge_at`, `legal_hold`. Стани `ACTIVE/TRASHED/PURGING/PURGED`. |
@@ -210,7 +217,7 @@ erDiagram
 | Питання | Рішення для FileFlow | Межа застосування |
 |---|---|---|
 | **Consensus** | Один PostgreSQL primary є єдиним арбітром змін. Окремі Raft/Paxos або розподілені голосування не потрібні; workers узгоджують володіння job через транзакції. | Один primary не є відмовостійким кластером. У разі його втрати запис зупиняється; автоматичного failover немає. |
-| **Batching** | Worker claim-ить одну готову задачу за транзакцію. Між задачами worker перевіряє, чи минуло 30 с від попереднього циклу звіряння. За один цикл розглядає до 100 кандидатів кожного типу: expiry/cleanup, завислі complete та purge. | API кожні 5 хв перераховує останні 8 завершених діб аналітики. Розміри пакетів і затримку перевіряють під навантаженням. |
+| **Batching** | Worker claim-ить одну готову задачу за транзакцію. Між задачами worker перевіряє, чи минуло 30 с від попереднього циклу звіряння. За один цикл розглядає до 100 кандидатів кожного типу: expiry/cleanup, завислі complete та purge. | Локальний API кожні 5 хв перераховує останні 8 завершених діб аналітики. Ліміти й перенесення розрахунків у цільовому профілі визначено в [моделі аналітики](./11-analytics-model.md#6-ізоляція-аналітичного-навантаження). |
 | **Streaming** | Браузер передає частини по 8 MiB, до 4 одночасно для файла. Worker читає об’єкт порціями по 256 KiB, обчислює SHA-256 і передає байти ClamAV. | FileFlow приймає файли розміром до 2 147 483 645 байтів. Граничний сценарій перевірено наскрізно. [Звіт](../VERIFICATION.md#verification-on-2026-12-12). |
 | **Consistency** | PostgreSQL гарантує атомарність метаданих; запис байтів, scan і reconciliation мають окремі межі commit. | Jobs можуть виконуватися повторно. Ідемпотентні переходи й fencing захищають кінцевий ефект. |
 
@@ -231,7 +238,7 @@ erDiagram
 | Share links / Restricted | PostgreSQL із хешем, BFF; токен у адресата | TTL 1–168 год; expiry/revoke закриває resolve. Метадані й хеш лишаються в БД | Через 30 днів від expiry/revoke прибрати хеш і службові поля. Backend. |
 | Кеш ідемпотентності / Restricted | PostgreSQL, BFF | 24 год; загальний прострочений запис прибирається при зверненні до ключа. Секретна відповідь шифрується | Додати періодичний cleanup; зберегти окремий інваріант «одна версія на upload». Backend. |
 | Аудит / Restricted | PostgreSQL, security admin | Append-only. Ротація аудиту ще не налаштована | 365 днів від події, окремий механізм контрольованого видалення; зафіксований hold для розслідування. Security admin. |
-| Події аналітики / Confidential; агрегати / Internal | PostgreSQL, OWNER свого простору або security admin | 30 днів від події; добові агрегати 180 днів від дати. Очищення в циклі проєкції | Перевіряти, що в агрегатах відсутні ідентифікатори працівників і файлів. Власник аналітики. |
+| Події аналітики / Confidential; агрегати / Internal | PostgreSQL, сервісні ролі для сирих подій. OWNER і security admin отримують агрегати в межах дозволеного scope | 30 днів від події, добові агрегати 180 днів від дати. Очищення в циклі проєкції | Цільова псевдонімізована проєкція `actor_day` зберігається 35 діб під службовою роллю. В агрегатах відсутні ідентифікатори працівників і файлів. Власник аналітики. |
 | Операційні логи й метрики / Internal | Docker і Prometheus, оператори | API/worker `json-file` 10 MiB × 3; TSDB 30 діб, ліміт 1 GB | 14 днів для централізованих логів після їхнього підключення. Operations. |
 | Recovery sets / Restricted | Зашифровані локальні архіви, operations | 30 діб; ротація після успішного створення архіву. Ключ зберігається окремо від off-host копії під час її перенесення | Налаштувати off-host зберігання; перед публікацією restore звірити purge/revoke і анулювати сесії. Operations + security admin. |
 
