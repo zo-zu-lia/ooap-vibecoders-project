@@ -2,7 +2,7 @@
 
 [← До вступу та змісту](../FileFlow_SRS.md)
 
-Для моніторингу FileFlow визначено **15 операційних метрик** і **10 правил сповіщення**. Таблиці описують джерела даних, допустимі межі, критичність і дії відповідальних команд. Конфігурація зберігається в `infra/monitoring`. [Правила Prometheus](../../infra/monitoring/alerts.yml).
+Для локального моніторингу FileFlow визначено **15 базових метрик** і **10 правил сповіщення**. Корпоративний профіль додає незалежне вимірювання SLO, доставку черговому та контроль свіжості сигнатур, втрат аналітики й відсутності трафіку. Пороги нижче розрізняють локальні правила та вимоги до корпоративної конфігурації. [Правила Prometheus](../../infra/monitoring/alerts.yml).
 
 ## 1. Збір метрик
 
@@ -17,7 +17,8 @@ flowchart LR
     RP["nginx /health/ready"]
     P["Prometheus"]
     A["Alertmanager: local dashboard"]
-    X["Цільовий off-host monitor"]
+    X["CloudWatch Synthetics / SLO alarms"]
+    BS["Better Stack: черговий, Slack, телефон"]
     W --> DB
     DB --> API
     BK --> N
@@ -26,8 +27,9 @@ flowchart LR
     P -->|"probe 15 с"| E
     E --> RP
     P -->|"alert rules: 30 с"| A
-    X -.->|"цільовий зовнішній HTTPS probe"| RP
-    A -.->|"цільовий heartbeat / notifications"| X
+    X -.->|"зовнішній HTTPS probe: app і storage"| RP
+    A -.->|"webhook і watchdog"| BS
+    X -.->|"SNS → HTTPS"| BS
 ```
 
 Prometheus скрейпить `api:8000`, `node-exporter:9100`, власний endpoint та edge probe через Blackbox. Edge probe звертається до nginx, а readiness перевіряє PostgreSQL і bucket. Фонові scan/FAILED зберігаються в PostgreSQL і віддаються API під час scrape. Для backup скрипт записує timestamp підтвердженого snapshot у textfile collector. Локальна TSDB має retention 30 днів і ліміт 1 GB. `/metrics` заблоковано на nginx; Prometheus і Alertmanager прив’язані до loopback. [Конфігурація scrape](../../infra/monitoring/prometheus.yml) · [Compose](../../compose.monitoring.yaml).
@@ -36,7 +38,7 @@ Prometheus скрейпить `api:8000`, `node-exporter:9100`, власний e
 
 | ID / метрика | Тип, формула й одиниця | Виміри | Ресурс / джерело | Зв’язок |
 |---|---|---|---|---|
-| O01 Доступність API | Gauge `probe_success`, 0/1. Місячна доступність = 100 × успішні / заплановані probes | `job=edge`, `instance` | Blackbox → nginx → API, PostgreSQL, MinIO | NFR-01, A01 |
+| O01 Доступність API | Gauge `probe_success`, 0/1. Місячна доступність = 100 × успішні / заплановані probes | `job=edge`, `instance` | Blackbox → nginx → API, PostgreSQL, MinIO | NFR-01, A01, A11 |
 | O02 p95 browse/search | Histogram `fileflow_http_request_duration_seconds_bucket`, p95 секунд за 5 хв | `route`, `method`, `route_group`, `le` | API middleware, група `browse_search` | NFR-02, A02 |
 | O03 Частка HTTP 5xx | Похідний gauge, 100 × rate 5xx / rate усіх за 5 хв | `route`, `method`, `status_class` джерела | API `fileflow_http_requests_total`; edge failures видно через O01 | NFR-01, A02 |
 | O04 Частка помилок залежності | Похідний gauge, 100 × failure rate / total rate за 5 хв | `dependency`, `operation`, `result` | `fileflow_dependency_requests_total`, адаптери OIDC/storage API та підсумки scan для AV; browser PUT окремо | R01, R06, R11, A03 |
@@ -51,6 +53,13 @@ Prometheus скрейпить `api:8000`, `node-exporter:9100`, власний e
 | O13 Вік recovery point | Gauge timestamp `fileflow_last_verified_recovery_point_timestamp_seconds`; години = (now − timestamp) / 3600 | `instance` scrape | Перевірений архів → textfile collector; час snapshot | NFR-06, A08 |
 | O14 Строк TLS | Gauge `probe_ssl_earliest_cert_expiry`; дні = (expiry − now) / 86 400 | `job`, `instance` | Blackbox для HTTPS. Для локального HTTP ряду немає | NFR-04, A09 |
 | O15 Стан scrape | Gauge `up`, 0/1 для налаштованого target | `job`, `instance` | Prometheus: API, host exporter, edge probe, власні метрики | Телеметрія, A10 |
+
+| Додатковий корпоративний сигнал | Тип і джерело | Розріз / призначення |
+|---|---|---|
+| O16 Вік активної бази ClamAV | `time() - fileflow_clamav_db_timestamp_seconds`. Health collector щохвилини зчитує дату бази, завантаженої clamd, через приватний VERSION. Окремий timestamp останнього успішного опитування дозволяє відрізнити стару базу від застарілого textfile. | `instance`, A12, R22–R24 |
+| O17 Втрачені події аналітики | Counter `analytics_events_dropped_total` з API, уже доступний у `/metrics`. Лічильник зростає за переповнення буфера або невдалого запису. | `instance`, A13, R32 |
+| O18 Продуктовий трафік | `fileflow_product_http_requests_total` з middleware, ініціалізований нулем. Рахує оброблені спроби на маршрутах browse/search/upload/download із корпоративною сесією. Health, metrics, polling і synthetic виключені за вузьким фільтром маршрутів та окремим синтетичним контекстом. | `instance`, A14 |
+| O19 Свіжість агрегатів | `time() - fileflow_analytics_last_success_timestamp_seconds`; мітка повністю опублікованого refresh. Проміжний результат не змінює timestamp. | `instance`, попередження stale у dashboard понад 30 хв, R31–R33 |
 
 Для counters використовують `rate/increase` з поправкою на restart; для p95 підсумовують bucket rates перед `histogram_quantile`. За відсутності ряду dashboard показує **No data**. ID користувача, файла, запиту та URL з параметрами до labels не потрапляють. RMA використовує захищені логи й request/job ID для розслідування окремих збоїв. [Інструментування](../../app/observability.py).
 
@@ -71,19 +80,103 @@ Prometheus скрейпить `api:8000`, `node-exporter:9100`, власний e
 | A09 TLS expiring / O14 | ≥14 днів | <14 днів; **1 год** | Строк сертифіката / Warning | Operations поновлює сертифікат і перевіряє TLS app/storage після зміни. Потрібен HTTPS target. |
 | A10 Scrape missing / O15 | 1 для кожного очікуваного target | `up=0`; **2 хв** | Доступність телеметрії / Critical | Operations перевіряє target, exporter, мережу й конфігурацію scrape; звіряє появу свіжих рядів. Для виявлення втрати всього вузла потрібно підключити зовнішній монітор. |
 
-Окремо від A01 SRS вимагає ≥99,5% за календарний місяць за незалежним плановим probe. Для A08 точка відновлення має перебувати в межах RPO, тому локальний таймер налаштовано на 12 год. A03 без мінімального обсягу викликів чутливий до малого трафіку. A10 бачить відмову налаштованого target; вилучення target із конфігурації потребує окремого контролю списку очікуваних цілей.
+Корпоративні правила доповнюють A01–A10. Для A08 перевіряється саме off-host recovery point. Для A10 перевіряються також очікувані targets із фіксованого переліку та зовнішній watchdog.
 
-## 4. Доставка та перевірка
+| Alert / сигнали | Допустимі значення | Умова, вікно і дія |
+|---|---|---|
+| A11 SLO burn rate / O01, external | Burn нижче порогів | Critical, якщо burn ≥14,4 одночасно за 1 год і 5 хв. Warning, якщо burn ≥6 за 6 год і 30 хв. Черговий застосовує A01 runbook і звіряє джерело втрати бюджету. |
+| A12 ClamAV signatures stale / O16 | База <24 год, останнє опитування ≤5 хв | Warning за віку ≥24 год протягом 5 хв. Critical за віку ≥48 год або відсутнього/старшого за 5 хв показника останнього опитування протягом 5 хв. Worker owner відновлює freshclam і reload. Після ≥48 год або невідомого віку нові версії залишаються PENDING_SCAN до свіжого підтвердженого scan. |
+| A13 Analytics observations dropped / O17 | Приріст 0 за 10 хв | Warning, якщо `sum(increase(analytics_events_dropped_total[10m])) > 0`. Backend звіряє timestamp, буфер і DB pressure та позначає уражений інтервал як неповний. |
+| A14 No product traffic / O18 | Приріст >0 за 30 хв в активний період | Warning, якщо приріст 0 за 30 хв протягом 5 хв, edge probe і API scrape здорові. Доставка в робочі дні 09:30–18:00 за Europe/Kyiv. Черговий перевіряє SSO, DNS, шлях запиту й очікувані канікули/простої. Наявність ряду перевіряє A10. |
 
-Локальний Alertmanager групує за `alertname`, чекає 30 с до першої групи, використовує інтервал групи 5 хв і повтор 4 год. Receiver `local-dashboard` показує стан на `localhost:9093`. Перед корпоративним розгортанням команда експлуатації під’єднує окремий receiver та зовнішні HTTPS probes до app/storage, а також heartbeat із незалежним сповіщенням про втрату monitoring. [Alertmanager config](../../infra/monitoring/alertmanager.yml).
+### SLI і бюджет помилок NFR-01
+
+У регіоні Frankfurt CloudWatch Synthetics щохвилини виконує два незалежно записані кроки з timeout 5 с для кожного. Помилка першого кроку дозволяє виконати другий. Крок API має отримати очікувану 2xx відповідь `/health/ready` через публічні DNS, TLS і nginx. Крок storage окремо перевіряє публічний DNS/TLS та очікувану відповідь приватного MinIO (403 з очікуваним кодом). Планова перевірка signed GET тестового CLEAN-об’єкта додатково звіряє реальну передачу й checksum. До NFR-01 входить крок API. [CloudWatch Synthetics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Canaries.html) · [Метрики кроків](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Canaries_metrics.html).
+
+За календарний місяць UTC очікується один результат API на хвилину. Після 2 хв допуску на доставку кожну порожню хвилину позначають failed і відкривають інцидент телеметрії, якщо порожні 3 послідовні слоти. Окрема Lambda за розкладом EventBridge обробляє хвилину із двохвилинною затримкою. Вона читає результат кроку API та публікує `FileFlow/SLI` `ApiSlotSuccess` зі значенням 100 або 0 і timestamp перевіреної хвилини. Повтори за однією хвилиною зводяться до одного значення. Окремий alarm зі статусом missing-as-breaching контролює три відсутні поспіль точки публікації SLI. `SLI = 100 × good slots / scheduled slots`. Бюджет помилок за цілі 99,5% дорівнює 0,005 × кількість хвилин, тобто 216 хв для 30 діб. Місячний звіт зберігає заплановані, успішні, невдалі й відсутні слоти.
+
+`burn(W) = (bad slots за W / scheduled slots за W) / 0,005`. Для алертів CloudWatch Application Signals використовує 60-секундний period-based SLO на основі `ApiSlotSuccess` з порогом ≥100, чотири lookback windows і дві composite alarms, кожна поєднує свою пару через AND. Вхідний ряд SLI має закриті 60-секундні слоти за правилом вище, тому пропущений probe витрачає бюджет. При 30-денному місяці 14,4× за годину витрачає приблизно 2% бюджету, 6× за 6 год — 5%. У тесті 5 поганих хвилин за останню годину з 1 поганою в останні 5 хв запускають Critical. Background A02 лишається індикатором продуктивності й 5xx для живих запитів. [CloudWatch SLO](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-ServiceLevelObjectives.html) · [Google SRE, multiwindow burn rate](https://sre.google/workbook/alerting-on-slos/).
+
+## 4. Доставка, чергування та ескалація
+
+Цільовий receiver — Better Stack Incidents. Alertmanager надсилає HTTPS webhook зі станом firing/resolved, а зовнішні CloudWatch alarms — у Better Stack через SNS HTTPS subscription. Для Critical і Warning використовуються окремі Better Stack інтеграції та політики. У сповіщенні передаються alert ID, severity, ресурс, час, посилання на runbook та dashboard. Токени, signed URL і персональні дані залишаються поза повідомленнями. [Prometheus integration](https://betterstack.com/docs/uptime/prometheus/) · [CloudWatch integration](https://betterstack.com/docs/uptime/aws-cloudwatch/).
+
+| Сигнал | Канал і власник | Реакція від доставки |
+|---|---|---|
+| Critical | Телефон і Slack `#fileflow-alerts` для primary Operations on-call 24/7. Щотижня призначають primary й backup у розкладі Better Stack. | Ack ≤5 хв, triage ≤10 хв. На 5-й хвилині без ack — телефон backup. На 15-й хвилині без ack або на 30-й хвилині без відновлення — Operations lead та власник компонента. Для A12 залучити Security. |
+| Warning | Slack `#fileflow-alerts` і email черговому, зі спрощеним групуванням. | Ack ≤30 хв у робочий час. На 60-й хвилині без ack — backup. Поза зміною Warning передається наступному черговому зранку. Масштабування інциденту підтверджує той, хто прийняв сповіщення. |
+| Втрата моніторингу, A10 | Окремий heartbeat Better Stack, 60 с із grace 300 с. Щохвилинний процес надсилає запит лише за наявності в Alertmanager активного `FileFlowWatchdog` від Prometheus. | Відсутність heartbeat понад 6 хв відкриває Critical. Паралельний HTTPS probe CloudWatch відрізняє збій вузла від збою локального стеку. |
+
+У локальному профілі receiver `local-dashboard` доступний на `localhost:9093`. У корпоративному профілі монтують site-specific Alertmanager config і URL webhook із runtime secret files. Ідентифікатор джерела та `alertname` у Better Stack використовують для кореляції повторів. Корпоративний фрагмент для маршрутизації має такий вигляд. [Alertmanager config](https://prometheus.io/docs/alerting/latest/configuration/) · [Better Stack heartbeat](https://betterstack.com/docs/uptime/cron-and-heartbeat-monitor/).
+
+```yaml
+route:
+  receiver: betterstack-warning
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - receiver: local-dashboard
+      matchers: ['alertname="FileFlowWatchdog"']
+    - receiver: betterstack-critical
+      matchers: ['severity="critical"']
+      group_wait: 10s
+    - receiver: betterstack-warning
+      matchers: ['alertname="A14NoProductTraffic"']
+      active_time_intervals: [business_hours]
+receivers:
+  - name: local-dashboard
+  - name: betterstack-critical
+    webhook_configs:
+      - url_file: /run/secrets/betterstack_critical_url
+        send_resolved: true
+  - name: betterstack-warning
+    webhook_configs:
+      - url_file: /run/secrets/betterstack_warning_url
+        send_resolved: true
+time_intervals:
+  - name: business_hours
+    time_intervals:
+      - location: Europe/Kyiv
+        weekdays: ['monday:friday']
+        times:
+          - start_time: '09:30'
+            end_time: '18:00'
+```
+
+Перед запуском Operations має створити розклад і перевірити firing, ack, неотриманий ack, ескалацію до backup і resolved на тестовому джерелі. Для A10 окремо зупиняють Prometheus, потім Alertmanager і перевіряють пропущений heartbeat. Для receiver щотижня створюють тестовий інцидент у staging та отримують підтвердження доставки обома каналами.
+
+## 5. Runbook-и для критичних алертів
+
+### A01 — API недоступний
+
+1. Підтвердити алерт у Better Stack. Зафіксувати першу невдалу хвилину, build SHA і поточний статус CloudWatch API/storage кроків. Перевірити DNS, TLS і `/health/ready` із мережі поза VM.
+2. Якщо VM доступна, перевірити nginx, API liveness і PostgreSQL/MinIO readiness окремо. Звірити O10/O11/O12 з останнім deploy. Зібрати журнали відповідної залежності з request ID.
+3. Якщо причина в процесі/релізі, виконати контрольований restart або повернути попередній перевірений digest після звірки міграцій. Для ENOSPC обмежити записи й розширити том. При втраті VM, зони або диска перейти до відновлення на чистій VM за DR.
+4. Дочекатися 5 послідовних успішних зовнішніх probes. Перевірити SSO, browse/search і signed GET відомого CLEAN файла з checksum. Записати тривалість, зачеплений scope та використаний бюджет SLO. Закрити інцидент після запису результатів. [DR](./08-resiliency-model.md#5-disaster-recovery-і-межі-slo).
+
+### A04 — worker зупинився або job у FAILED
+
+1. Зафіксувати job kind, вік, спроби, код помилки й анонімізований обсяг черги. Звірити worker logs, lease age, PostgreSQL, S3 і clamd. Для SCAN перевірити версію завантаженої бази та quarantine.
+2. Усунути причину. Якщо черга росте, тимчасово обмежити нові uploads. Для перерваної задачі дочекатися expiry lease. Для FAILED security admin повторно запускає задачу після ремонту через Retry.
+3. Для COMPLETE звірити єдину версію та квоту. Для SCAN перевірити контрольним файлом CLEAN та інваріант PENDING_SCAN, доки scan не завершився. Для PURGE перевірити hold, очікуваний стан і єдиний ефект в аудиті. Відстежити вік черги ≤900 с та відсутність нових FAILED за 15 хв перед закриттям.
+
+### A08 — прострочена точка відновлення
+
+1. Підтвердити вік останнього перевіреного `snapshotAt` за remote manifest. Перевірити таймер, журнал останнього запуску, staging-space, доступ до PostgreSQL/S3, права запису в backup bucket та доступність окремого ключа для restore.
+2. Усунути причину й повторно створити повний зашифрований набір. Перевірити, що API й worker повернулися до ready. Опублікувати remote marker після перевірки архіву та контрольної суми у bucket. За відсутності точки в межах 24 год негайно ескалувати Operations lead порушення RPO.
+3. Завантажити новий recovery set під окремою роллю й виконати ізольований restore drill. Звірити SHA-256, посилання БД, відкликання сесій і вік recovery point. Записати фактичні RPO/RTO, update O13 та результат перевірки перед закриттям інциденту. [Backup workflow](../LOCAL_DEVELOPMENT.md#backups-and-recovery-checks).
+
+## 6. Перевірки
 
 | Перевірка | Очікуваний сигнал |
 |---|---|
-| Зупинити API та перевірити edge probe | A01 після 2 хв; O01 і O15 розрізняють результат probe і scrape. |
-| Перевірити 5xx/p95 із достатнім API-трафіком | A02 враховує ≥100 відповідей і `for: 10m`. |
-| Відтворити недоступний scanner у тесті | A03/A04 за умови досягнення порогів; upload залишається PROCESSING/PENDING_SCAN. |
-| Подати тестові значення RAM, диска, backup age і TLS | A05/A06/A08/A09 спрацьовують на відповідному боці межі. |
-| Зупинити exporter; окремо вимкнути VM у тестовому середовищі | Локально A10 для exporter; незалежний probe потрібен для перевірки втрати всієї VM. |
-| Створити й перевірити архів, потім виконати ізольоване відновлення | `backup.py create` після перевірки архіву записує час знімка `snapshotAt` для O13. `backup.py drill` перевіряє контрольні суми й посилання БД та залишає час точки відновлення без змін. |
+| Зупинити API в staging, потім вимкнути всю VM | A01 локально після 2 хв. CloudWatch і Better Stack доставляють зовнішній Critical і при відмові VM. |
+| Подати 5xx/p95 із достатнім API-трафіком і окремо тестову послідовність поганих хвилин | A02 враховує ≥100 відповідей і `for: 10m`. A11 перевіряє обидва вікна кожного рівня. |
+| Залишити scan із технічною відмовою, потім подати застарілу дату бази clamd | A03/A04 за порогами; A12 попереджає після 24 год, а за 48 год відсутній перехід у CLEAN. |
+| Подати тестові значення RAM, диска, backup age і TLS та запустити restore | A05/A06/A08/A09 переходять за порогами. Позначка O13 відображає snapshot, на якому перевірено повний recovery set. |
+| Зупинити scrape, Alertmanager і змоделювати відмову webhook | A10 бачить exporter, зовнішній heartbeat бачить втрату стеку. Повторна доставка і ескалація перевіряються тестовим інцидентом. |
+| Переповнити тестовий буфер і подати 0 трафіку в робоче вікно | A13 спрацьовує за приростом counter. A14 спрацьовує зі справними probe та scrape. Вночі доставка A14 не виконується. |
 
-Перевірка 12.12.2026 зафіксувала чотири доступні scrape targets, проходження `promtool check rules` для десяти правил і реальний backup/restore drill. Перевірку маршрутизації до зовнішнього receiver виконують після його налаштування. [Звіт](../VERIFICATION.md#verification-on-2026-12-12) · [RMA workbook](./08-resiliency-model.md#3-rma-workbook).
+Перевірка 12.12.2026 зафіксувала чотири доступні scrape targets, проходження `promtool check rules` для десяти локальних правил і backup/restore drill. Для корпоративної конфігурації застосовують ці перевірки після налаштування AWS і Better Stack. [Звіт](../VERIFICATION.md#verification-on-2026-12-12) · [RMA workbook](./08-resiliency-model.md#3-rma-workbook).
