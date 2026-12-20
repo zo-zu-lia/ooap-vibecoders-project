@@ -13,6 +13,8 @@
 ```
 
 Відкрийте **http://localhost:8080** і ввійдіть за допомогою тестових облікових даних із `.local/credentials.txt`.
+Для одночасної демонстрації ролей використовуйте різні акаунти. [Повторний вхід через Dex](./docs/LOCAL_DEVELOPMENT.md#session-revalidation) замінює попередній refresh token того самого користувача.
+
 Docker Compose запускає API, worker, PostgreSQL, приватне S3-сховище, ClamAV, Dex OIDC та reverse proxy з лімітами пам'яті.
 
 [Local development guide](./docs/LOCAL_DEVELOPMENT.md) описує запуск, ролі, тести, резервне копіювання, відновлення й моніторинг.
@@ -40,5 +42,5 @@ Docker Compose запускає API, worker, PostgreSQL, приватне S3-с�
 | [Resiliency model](./docs/FileFlow_SRS/08-resiliency-model.md) | CID з 11 взаємодіями, RMA з 33 сценаріями відмов, кількісне ранжування та перевірки відновлення |
 | [Security model](./docs/FileFlow_SRS/09-security-model.md) | 2 потоки, STRIDE за елементами DFD, 15 загроз із планом заходів та оцінкою ризику до і після контролів |
 | [Deployment model](./docs/FileFlow_SRS/10-deployment-model.md) | Локальний Compose, проєкт розгортання на AWS Lightsail, кошторис, резервування та перехід до Multi-AZ |
-| [Analytics model](./docs/FileFlow_SRS/11-analytics-model.md) | 15 продуктових метрик із цілями. Локально доступні 12 метрик і 2 воронки, ще 3 метрики заплановано для оцінки утримання |
-| [Monitoring & alerting model](./docs/FileFlow_SRS/12-monitoring-alerting-model.md) | Локально 15 метрик і 10 правил. Корпоративна модель охоплює 19 метрик, 14 правил, доставку черговому та 3 інструкції реагування |
+| [Analytics model](./docs/FileFlow_SRS/11-analytics-model.md) | 15 продуктових метрик, зокрема WAU, MAU й повернення наступного тижня, дві воронки та фільтри за роллю, розміром і TTL |
+| [Monitoring & alerting model](./docs/FileFlow_SRS/12-monitoring-alerting-model.md) | 19 метрик у моделі, 14 типів сповіщень, TLS лише з HTTPS, [опційний webhook](./docs/LOCAL_DEVELOPMENT.md#optional-alert-webhook) та 3 інструкції реагування |

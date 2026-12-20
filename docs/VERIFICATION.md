@@ -1,7 +1,7 @@
 # Local verification
 
 The baseline below was recorded on 2026-10-11. See the
-[latest verification](#verification-on-2026-12-12) for the updated deployment.
+[latest verification](#verification-on-2026-12-22) for the updated deployment.
 
 The local Docker deployment was exercised with real PostgreSQL, S3 storage,
 Dex OIDC and ClamAV. The browser uses the same authenticated API and direct
@@ -197,3 +197,67 @@ The earlier 46-test run above used the previous contract.
 Swagger Parser validated the specification. The Markdown JSON examples passed
 schema validation, all 102 internal links resolved, and Chromium rendered all
 20 Mermaid diagrams across the base specification and Task 3.
+
+## Verification on 2026-12-22
+
+**All 63 distinct tests passed across runs after the fixes.** The combined
+process stopped at the execution time limit after 60 passes. The remaining
+three worker tests passed together in 231.18 seconds, including the 60-second
+signed URL expiry, the 20-upload limit and stale signature handling.
+A separate rerun of all 51 non-worker tests included six Chromium journeys
+and additional assertions for owner policy access and folder creation without
+an idempotency key. Together with the two scanner scenarios on the same
+deployment, the HTTP checks covered 35 of 35 documented operations.
+The test helper still emits a deprecation warning for `jsonschema.RefResolver`.
+
+The isolated Compose deployment used separate database, object storage and
+ClamAV volumes. The migration ran against the earlier schema and could be
+repeated on a populated database.
+
+### Analytics, scanning and monitoring
+
+Before the session fix, the 43 tests outside the worker suite passed, including five Chromium journeys.
+The dashboard also fit 390 px and 1360 px viewports without horizontal scrolling.
+A synthetic cohort spanning the Kyiv daylight saving transition gave 10 weekly
+and 20 monthly active employees. Six of 12 employees returned the following
+week. Both ratios were 50%. The test rolled back the cohort. A fresh deployment
+leaves ratios unavailable until it has enough completed days or weeks.
+
+The initial worker run passed 11 of 12 tests. The remaining test exposed a
+clock read before the ClamAV VERSION response at the 48-hour cutoff. After the
+fix, the stale database blocked publication and download. A retry with fresh
+signatures made the file available. A unit test also covers crossing the cutoff
+while waiting for VERSION. Both scanner scenarios passed on a targeted rerun.
+
+Prometheus reported four healthy targets. `promtool` validated 17 rules and
+passed the rule tests. Both Alertmanager configurations passed `amtool`.
+The optional webhook delivered firing and resolved notifications to a local
+HTTP receiver, which returned 200 for each. External paging, host-loss
+detection and a full month of availability were outside this check.
+
+An encrypted backup from the separate browser demonstration restored four
+objects for three active files in 2.32 seconds. The drill used a temporary
+database and bucket. The 23 objects and 17 files on slide 17 refer to the
+December 12 drill.
+
+### Session revalidation and contract checks
+
+A subsequent combined run passed 52 of 55 tests. Three worker scenarios
+received 503 when FileFlow tried to refresh an older login after the browser
+suite had signed in with the same account. All three passed separately.
+Two browser contexts reproduced the issue independently of the worker.
+
+The local Dex client replaces the earlier refresh grant on a second login.
+FileFlow now commits revocation of the rejected session and clears its
+encrypted token before returning 401. The browser test advances only the
+identity-check timestamps in the test database. It verifies the sign-in
+screen in the older browser, continued access in the newer one and successful
+sign-in again. Separate unit tests exercise provider failures and invalid
+grants. API test modules obtain independent logins.
+
+The version in FastAPI and the published contract is 1.1.0. All 35 method and
+path pairs match after normalizing path variable names. The query parameter
+names, required flags and defaults also match. All 94 fields in the overview
+and 102 fields in the ER diagrams were checked against PostgreSQL across
+16 domain tables. Chromium rendered all 21 Mermaid diagrams. The 22 slides
+and speaker notes were checked, including the QR destination in both formats.
