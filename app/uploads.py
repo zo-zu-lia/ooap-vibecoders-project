@@ -17,7 +17,7 @@ from .db import connection
 from .errors import Problem
 from .security import (
     Actor, audit, file_access, get_actor, idempotency_get, idempotency_put,
-    normalize_name, workspace_access,
+    normalize_name, workspace_access, workspace_role,
 )
 
 router = APIRouter()
@@ -142,12 +142,14 @@ def _initiate(actor, request, body, key, folder_id=None, file_id=None):
                 raise Problem(409, "IDEMPOTENCY_KEY_REUSED", "This key was used for another upload request.")
             upload = _upload_access(conn, actor, prior["id"], lock=True)
             request.state.analytics_workspace = upload["workspace_id"]
+            request.state.analytics_role = workspace_role(conn, actor.id, upload["workspace_id"]) or "NO_MEMBERSHIP"
             cached = idempotency_get(conn, actor.id, operation, key, request_body)
             if cached:
                 return cached
         else:
             if file_id:
                 file = file_access(conn, actor, file_id, minimum="EDITOR", lock="update")
+                request.state.analytics_role = file["workspace_role"]
                 folder_id, workspace_id = file["folder_id"], file["workspace_id"]
                 name, normalized = file["name"], file["normalized_name"]
                 expected = body.expectedVersionNo
@@ -156,7 +158,7 @@ def _initiate(actor, request, body, key, folder_id=None, file_id=None):
                 if not folder:
                     raise Problem(404, "NOT_FOUND", "Folder not found.")
                 workspace_id = folder["workspace_id"]
-                workspace_access(conn, actor, workspace_id, minimum="EDITOR", lock="update")
+                request.state.analytics_role = workspace_access(conn, actor, workspace_id, minimum="EDITOR", lock="update")["my_role"]
                 name, normalized, expected = body.name.strip(), normalize_name(body.name), None
                 occupied = conn.execute(
                     """SELECT 1 FROM files WHERE folder_id=%s AND normalized_name=%s AND purge_state='ACTIVE'
@@ -437,6 +439,8 @@ def download_for_file(conn, file_row, actor, request_id):
 def download_link(file_id: UUID, request: Request, response: Response, actor: Actor = Depends(get_actor)):
     with connection() as conn:
         file = file_access(conn, actor, file_id, lock="share")
+        request.state.analytics_role = file["workspace_role"]
+        request.state.analytics_workspace = file["workspace_id"]
         result = download_for_file(conn, file, actor, request.state.request_id)
     response.headers["Cache-Control"] = "no-store"
     return result

@@ -1,0 +1,9 @@
+# Optional overlay, after compose.monitoring.yaml. URL stays out of the config and environment.
+services:
+  alertmanager:
+    volumes:
+      - ./infra/monitoring/alertmanager-webhook.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets: [alert_webhook]
+secrets:
+  alert_webhook:
+    file: ./.local/alert-webhook.url

@@ -145,9 +145,9 @@ def admin_workspaces(actor: Actor=Depends(get_actor)):
 
 
 @router.get('/workspaces/{workspaceId}/items')
-def items(workspaceId: UUID,parentId: UUID|None=None,cursor: str|None=Query(None,max_length=4096),actor: Actor=Depends(get_actor)):
+def items(request: Request,workspaceId: UUID,parentId: UUID|None=None,cursor: str|None=Query(None,max_length=4096),actor: Actor=Depends(get_actor)):
     with connection() as conn:
-        workspace_access(conn,actor,workspaceId)
+        request.state.analytics_role=workspace_access(conn,actor,workspaceId)['my_role']
         parent = parentId if parentId is not None else root_folder(conn, workspaceId)
         if parentId is not None and not conn.execute(
                 'SELECT 1 FROM folders WHERE id=%s AND workspace_id=%s', (parent, workspaceId)).fetchone():
@@ -311,9 +311,11 @@ def revoke_permission(fileId: UUID,userId: UUID,request: Request,actor: Actor=De
 
 
 @router.get('/files/{fileId}/share-links')
-def share_links(fileId: UUID,actor: Actor=Depends(get_actor)):
+def share_links(fileId: UUID,request: Request,actor: Actor=Depends(get_actor)):
     with connection() as conn:
-        file_access(conn,actor,fileId,'OWNER',allow_deleted=True)
+        row=file_access(conn,actor,fileId,'OWNER',allow_deleted=True)
+        request.state.analytics_role=row['workspace_role']
+        request.state.analytics_workspace=row['workspace_id']
         rows=conn.execute('SELECT * FROM share_links WHERE file_id=%s ORDER BY created_at DESC',(fileId,)).fetchall()
         return [dict(id=r['id'],recipientUserId=r['recipient_user_id'],expiresAt=r['expires_at'],revokedAt=r['revoked_at']) for r in rows]
 
@@ -323,6 +325,8 @@ def share(fileId: UUID,body: ShareInput,request: Request,actor: Actor=Depends(ge
     operation=f'POST /files/{fileId}/share-links'
     with connection() as conn:
         row=file_access(conn,actor,fileId,'OWNER','update')
+        request.state.analytics_role=row['workspace_role']
+        request.state.analytics_workspace=row['workspace_id']
         ensure_recipient(conn,body.recipientUserId)
         previous=idempotency_get(conn,actor.id,operation,idempotency_key,body.model_dump())
         if previous is not None:
@@ -335,8 +339,8 @@ def share(fileId: UUID,body: ShareInput,request: Request,actor: Actor=Depends(ge
         secret=secrets.token_urlsafe(32)
         share_id=uuid4()
         expiry=now()+timedelta(hours=body.expiresInHours)
-        conn.execute('INSERT INTO share_links(id,file_id,recipient_user_id,created_by,secret_hash,expires_at) VALUES (%s,%s,%s,%s,%s,%s)',
-                     (share_id,fileId,body.recipientUserId,actor.id,digest(secret),expiry))
+        conn.execute('INSERT INTO share_links(id,file_id,recipient_user_id,created_by,secret_hash,expires_at,ttl_hours) VALUES (%s,%s,%s,%s,%s,%s,%s)',
+                     (share_id,fileId,body.recipientUserId,actor.id,digest(secret),expiry,body.expiresInHours))
         result=dict(id=share_id,url=settings.app_origin+'/#share='+secret,recipientUserId=body.recipientUserId,expiresAt=expiry)
         conn.execute('UPDATE workspaces SET acl_revision=acl_revision+1 WHERE id=%s',(row['workspace_id'],))
         audit(conn,actor.id,'SHARE_CREATED',fileId,request.state.request_id,workspace_id=row['workspace_id'])
@@ -381,6 +385,7 @@ def resolve_share(body: ResolveInput,request: Request,actor: Actor=Depends(get_a
             raise Problem(404,'NOT_FOUND','Shared file is no longer available.')
         download=download_for_file(conn,row,actor,request.state.request_id)
         request.state.analytics_workspace=row['workspace_id']
+        request.state.analytics_role=workspace_role(conn,actor.id,row['workspace_id']) or 'NO_MEMBERSHIP'
         audit(conn,actor.id,'SHARE_RESOLVED',row['id'],request.state.request_id,workspace_id=row['workspace_id'])
         from .analytics import record_event
         record_event(conn,event_name='share.resolve_succeeded',actor_id=actor.id,
@@ -413,6 +418,7 @@ def search(request: Request,workspaceId: UUID,q: str=Query(min_length=2,max_leng
             ORDER BY f.normalized_name, f.id LIMIT 101''',
             (actor.id, workspaceId, pattern, bool(inherited),
              pos[0] if pos else None, pos[0] if pos else None, pos[1] if pos else None)).fetchall()
+        request.state.analytics_role=inherited or 'NO_MEMBERSHIP'
         request.state.analytics_search=dict(workspace_id=workspaceId,result_bucket='zero' if not rows else 'one_or_more')
         request.state.analytics_workspace=workspaceId
         results = []

@@ -78,7 +78,16 @@ with connection() as conn:
     conn.execute("UPDATE sessions SET identity_checked_at=now()-interval '10 minutes',refresh_token_encrypted=%s WHERE id_hash=%s",
                  (cipher().encrypt(b'nonexistent-refresh-token').decode(),'{key}'))
 ''')
-        api.get('/workspaces',expected=503)
+        error=api.get('/workspaces',expected=401)
+        assert error['code']=='UNAUTHENTICATED' and error['retryable'] is False
+        assert database_check(f'''
+import json
+from app.db import connection
+with connection() as conn:
+    row=conn.execute("SELECT revoked_at IS NOT NULL AND refresh_token_encrypted IS NULL AS revoked FROM sessions WHERE id_hash=%s",('{key}',)).fetchone()
+    print(json.dumps(row['revoked']))
+''')
+        api.get('/me',expected=401)
     finally:
         api.client.close()
 

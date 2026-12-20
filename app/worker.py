@@ -16,7 +16,7 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from . import storage
+from . import clamav, storage
 from .db import connection
 from .security import audit
 from .uploads import enqueue, finish_upload, utcnow
@@ -139,7 +139,10 @@ def scan(job, lease):
     started = time.monotonic()
     outcome = "technical_failure"
     try:
+        clamav.require_fresh_database()
         rejection = storage.verify_object(upload, lease.check)
+        if not rejection:
+            clamav.require_fresh_database()
         outcome = "rejected" if rejection else "clean"
     finally:
         try:

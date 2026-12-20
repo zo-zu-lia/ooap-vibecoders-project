@@ -13,6 +13,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, NAMESPACE_URL, uuid5
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
@@ -35,7 +36,7 @@ _thread=None
 
 
 def record_event(conn,event_name,actor_id=None,workspace_id=None,resource_id=None,version_no=None,
-                 operation_id=None,result='SUCCESS',reason_code=None,result_bucket=None,occurred_at=None):
+                 operation_id=None,result='SUCCESS',reason_code=None,result_bucket=None,occurred_at=None,role=None):
     if event_name not in EVENTS:
         raise ValueError('Unsupported analytics event')
     if result_bucket not in (None,'zero','one_or_more'):
@@ -44,11 +45,15 @@ def record_event(conn,event_name,actor_id=None,workspace_id=None,resource_id=Non
     operation_key=hashlib.sha256(f'{event_name}:{actor_key}:{resource_id}:{operation_id}'.encode()).hexdigest()
     try:
         with conn.transaction():
-            conn.execute('''INSERT INTO analytics_events(id,event_name,actor_key,workspace_id,resource_id,version_no,operation_key,result,reason_code,result_bucket,occurred_at,is_synthetic)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(operation_key) DO NOTHING''',
+            inserted=conn.execute('''INSERT INTO analytics_events(id,event_name,actor_key,workspace_id,resource_id,version_no,operation_key,result,reason_code,result_bucket,occurred_at,is_synthetic,workspace_role_at_event)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(operation_key) DO NOTHING
+               RETURNING (occurred_at AT TIME ZONE 'Europe/Kyiv')::date AS day''',
                (uuid5(NAMESPACE_URL,operation_key),event_name,actor_key,workspace_id,resource_id,version_no,operation_key,
                 'SUCCESS' if result=='SUCCESS' else 'FAILED',reason_code if reason_code in REASONS else ('OTHER' if reason_code else None),
-                result_bucket,occurred_at or datetime.now(timezone.utc),settings.seed_demo))
+                result_bucket,occurred_at or datetime.now(timezone.utc),settings.seed_demo,role)).fetchone()
+            if inserted and event_name=='activity.authorized' and result=='SUCCESS' and workspace_id and actor_key:
+                conn.execute('''INSERT INTO analytics_actor_day(day,workspace_id,actor_key)
+                     VALUES (%s,%s,%s) ON CONFLICT DO NOTHING''',(inserted['day'],workspace_id,actor_key))
     except Exception:
         analytics_dropped()
         log.warning('Analytics observation dropped')
@@ -119,13 +124,14 @@ def observe_request(request,status):
         # Polling, session reads, admin screens, and metrics never inflate activity.
         active=(route.endswith('/items') or route.endswith('/search') or route.endswith('/download-link') or
                 route.endswith('/uploads') or route.endswith('/share-links') or route.endswith('/share-links/resolve'))
+        observed=dict(role=getattr(request.state,'analytics_role','UNKNOWN'),occurred_at=datetime.now(timezone.utc))
         if active:
             enqueue_event(event_name='activity.authorized',actor_id=actor_id,workspace_id=workspace_id,
-                          resource_id=resource_id,operation_id=request.state.request_id)
+                          resource_id=resource_id,operation_id=request.state.request_id,**observed)
         search=getattr(request.state,'analytics_search',None)
         if search:
             enqueue_event(event_name='search.executed',actor_id=actor_id,workspace_id=search['workspace_id'],
-                          operation_id=request.state.request_id,result_bucket=search['result_bucket'])
+                          operation_id=request.state.request_id,result_bucket=search['result_bucket'],**observed)
 
 
 def _percent(n,d):
@@ -137,32 +143,101 @@ def _metric(id,label,value,unit='count',sample=None,status=None,**extra):
                 status=status or ('observed' if value is not None else 'unavailable'),**extra)
 
 
-def summarize(conn,start,end,workspace_id=None):
+SIZE_BOUNDS = {
+    'le_1_mib': (0, 1024**2),
+    'le_100_mib': (1024**2, 100 * 1024**2),
+    'le_1_gib': (100 * 1024**2, 1024**3),
+    'gt_1_gib': (1024**3, 2 * 1024**3),
+}
+TTL_BOUNDS = {'le_24h': (1, 24), 'gt_24h': (25, 168)}
+KYIV = ZoneInfo('Europe/Kyiv')
+
+
+def retention_metrics(conn, workspace_id, end, *, owner):
+    """Count people across completed calendar windows, never sum daily counts."""
+    today = end.astimezone(KYIV).date()
+    monday = today - timedelta(days=today.weekday())
+    week_start, month_start = today - timedelta(days=7), today - timedelta(days=30)
+    first, second = monday - timedelta(days=14), monday - timedelta(days=7)
+    started = conn.execute("SELECT value::timestamptz AS since FROM app_metadata WHERE key='actor_day_started_at'").fetchone()
+
+    def complete(day):
+        return started and started['since'] <= datetime.combine(day, datetime.min.time(), KYIV)
+
+    counts = conn.execute("""
+        WITH people AS (
+          SELECT actor_key, bool_or(day >= %s) AS weekly,
+                 bool_or(day >= %s AND day < %s) AS prior,
+                 bool_or(day >= %s AND day < %s) AS subsequent
+          FROM analytics_actor_day
+          WHERE day >= %s AND day < %s AND (%s::uuid IS NULL OR workspace_id=%s)
+          GROUP BY actor_key
+        )
+        SELECT count(*) AS mau, count(*) FILTER (WHERE weekly) AS wau,
+               count(*) FILTER (WHERE prior) AS cohort,
+               count(*) FILTER (WHERE prior AND subsequent) AS returned
+        FROM people
+    """,(week_start,first,second,second,monday,month_start,today,workspace_id,workspace_id)).fetchone()
+    wau = counts['wau'] if complete(week_start) else None
+    mau = counts['mau'] if complete(month_start) else None
+    cohort = counts['cohort'] if complete(first) else None
+    returned = counts['returned'] if cohort is not None else None
+    frequency = _percent(wau, mau)
+    result = [
+        _metric('B13','Active employees · WAU / MAU',wau,'people',weeklyActive=wau,monthlyActive=mau,
+                status='provisional' if mau is None else 'observed'),
+        _metric('B14','WAU / MAU',frequency,'percent',mau),
+        _metric('B15','Returned the following week',_percent(returned,cohort),'percent',cohort),
+    ]
+    if owner:
+        if wau is not None and (wau < 5 or (mau is not None and 0 < mau-wau < 5)):
+            suppress(result[0])
+            suppress(result[1])
+        if cohort is not None and (cohort < 5 or returned < 5 or cohort-returned < 5):
+            suppress(result[2])
+    return result
+
+
+def suppress(metric):
+    metric.update(value=None,sampleSize=None,status='suppressed')
+    for key in ('p50','dailyActive','weeklyActive','monthlyActive'):
+        if key in metric:
+            metric[key]=None
+
+
+def summarize(conn,start,end,workspace_id=None,*,size=None,ttl=None,role=None,owner=False):
     """All joins use stable domain IDs; repeated delivery/HTTP retries cannot inflate facts."""
     scope='(%s::uuid IS NULL OR workspace_id=%s)'
     args=(workspace_id,workspace_id,start,end)
+    role_sql=" AND coalesce(workspace_role_at_event,'UNKNOWN')=%s" if role else ''
+    roles=(role,) if role else ()
+    size_sql=' AND u.size_bytes>%s AND u.size_bytes<=%s' if size else ''
+    upload_args=args+SIZE_BOUNDS[size] if size else args
+    ttl_sql=''' AND coalesce(s.ttl_hours,round(extract(epoch FROM (s.expires_at-s.created_at))/3600))
+                      BETWEEN %s AND %s''' if ttl else ''
+    share_args=args+TTL_BOUNDS[ttl] if ttl else args
     activity=conn.execute(f'''SELECT count(DISTINCT actor_key) AS n FROM analytics_events
-       WHERE {scope} AND occurred_at>=%s AND occurred_at<%s AND event_name='activity.authorized' AND result='SUCCESS' ''',args).fetchone()['n']
+       WHERE {scope} AND occurred_at>=%s AND occurred_at<%s AND event_name='activity.authorized' AND result='SUCCESS' {role_sql}''',args+roles).fetchone()['n']
     today=datetime.now(ZoneInfo('Europe/Kyiv')).replace(hour=0,minute=0,second=0,microsecond=0)
     daily=conn.execute(f'''SELECT count(DISTINCT actor_key) AS n FROM analytics_events WHERE {scope}
-       AND occurred_at>=%s AND occurred_at<%s AND event_name='activity.authorized' AND result='SUCCESS' ''',
-       (workspace_id,workspace_id,max(start,today),end)).fetchone()['n']
-    uploads=conn.execute('''SELECT u.id,u.created_at,u.expected_version_no,v.created_at AS committed_at,
+       AND occurred_at>=%s AND occurred_at<%s AND event_name='activity.authorized' AND result='SUCCESS' {role_sql}''',
+       (workspace_id,workspace_id,max(start,today),end)+roles).fetchone()['n']
+    uploads=conn.execute(f'''SELECT u.actor_id,u.id,u.created_at,u.expected_version_no,v.created_at AS committed_at,
          a.created_at AS ready_at,
          EXISTS(SELECT 1 FROM analytics_events e WHERE e.event_name='download.link_issued' AND e.result='SUCCESS'
             AND e.resource_id=u.file_id AND e.version_no=u.version_no AND e.occurred_at>=a.created_at
             AND e.occurred_at<=u.created_at+interval '24 hours') AS linked
          FROM upload_sessions u LEFT JOIN file_versions v ON v.upload_id=u.id
          LEFT JOIN audit_events a ON a.effect_key='scan:'||u.id::text AND a.action='SCAN_CLEAN'
-         WHERE (%s::uuid IS NULL OR u.workspace_id=%s) AND u.created_at>=%s AND u.created_at<%s''',args).fetchall()
+         WHERE (%s::uuid IS NULL OR u.workspace_id=%s) AND u.created_at>=%s AND u.created_at<%s {size_sql}''',upload_args).fetchall()
     observed_at=datetime.now(timezone.utc)
     mature_uploads=[u for u in uploads if u['created_at']+timedelta(hours=24)<=observed_at]
     committed=lambda u: bool(u['committed_at'] and u['committed_at']<=u['created_at']+timedelta(hours=24))
     ready=lambda u: bool(committed(u) and u['ready_at'] and u['ready_at']<=u['created_at']+timedelta(hours=24))
-    latency_rows=conn.execute('''SELECT EXTRACT(EPOCH FROM a.created_at-u.created_at) AS elapsed FROM upload_sessions u
+    latency_rows=conn.execute(f'''SELECT EXTRACT(EPOCH FROM a.created_at-u.created_at) AS elapsed FROM upload_sessions u
       JOIN audit_events a ON a.effect_key='scan:'||u.id::text AND a.action='SCAN_CLEAN'
       WHERE (%s::uuid IS NULL OR u.workspace_id=%s) AND a.created_at>=%s AND a.created_at<%s
-      AND a.created_at<=u.created_at+interval '24 hours' ''',args).fetchall()
+      AND a.created_at<=u.created_at+interval '24 hours' {size_sql}''',upload_args).fetchall()
     ready_times=sorted(float(r['elapsed']) for r in latency_rows)
     def quantile(values,q):
         if not values:
@@ -173,18 +248,18 @@ def summarize(conn,start,end,workspace_id=None):
         return round(values[low]+(values[high]-values[low])*(point-low),3)
     restores=conn.execute(f"SELECT count(*) AS n FROM audit_events WHERE {scope} AND created_at>=%s AND created_at<%s AND action='VERSION_RESTORED'",args).fetchone()['n']
     downloads=conn.execute(f"SELECT count(*) AS n FROM audit_events WHERE {scope} AND created_at>=%s AND created_at<%s AND action='DOWNLOAD_LINK_ISSUED'",args).fetchone()['n']
-    shares=conn.execute('''SELECT s.id,s.expires_at,s.revoked_at,
+    shares=conn.execute(f'''SELECT s.created_by,s.id,s.expires_at,s.revoked_at,
        EXISTS(SELECT 1 FROM analytics_events e WHERE e.resource_id=s.id AND e.event_name='share.resolve_attempted'
           AND e.occurred_at>=s.created_at AND e.occurred_at<s.expires_at) AS attempted,
        EXISTS(SELECT 1 FROM analytics_events e WHERE e.resource_id=s.id AND e.event_name='share.resolve_succeeded'
           AND e.result='SUCCESS' AND e.occurred_at>=s.created_at AND e.occurred_at<s.expires_at
           AND (s.revoked_at IS NULL OR e.occurred_at<=s.revoked_at)) AS resolved
        FROM share_links s JOIN files f ON f.id=s.file_id
-       WHERE (%s::uuid IS NULL OR f.workspace_id=%s) AND s.created_at>=%s AND s.created_at<%s''',args).fetchall()
+       WHERE (%s::uuid IS NULL OR f.workspace_id=%s) AND s.created_at>=%s AND s.created_at<%s {ttl_sql}''',share_args).fetchall()
     mature_shares=[s for s in shares if s['expires_at']<=observed_at]
     searches=conn.execute(f'''SELECT count(*) AS total,count(*) FILTER(WHERE result_bucket='zero') AS empty
        FROM analytics_events WHERE {scope} AND occurred_at>=%s AND occurred_at<%s
-       AND event_name='search.executed' AND result='SUCCESS' ''',args).fetchone()
+       AND event_name='search.executed' AND result='SUCCESS' {role_sql}''',args+roles).fetchone()
     attempts=conn.execute(f'''SELECT event_name,count(*) AS total,count(*) FILTER(WHERE result='SUCCESS') AS successes,
         count(*) FILTER(WHERE reason_code='VERSION_CONFLICT') AS conflicts FROM analytics_events WHERE {scope}
         AND occurred_at>=%s AND occurred_at<%s AND event_name IN ('version.complete_attempted','file.recover_attempted') GROUP BY event_name''',args).fetchall()
@@ -226,6 +301,15 @@ def summarize(conn,start,end,workspace_id=None):
         sharing=dict(**share_steps(shares), mature=mature_share_count,
                      provisional=len(shares)-mature_share_count, matureSteps=mature_share_steps),
     )
+    if owner:
+        for filtered,rows,key,name,indices in (
+            (size,uploads,'actor_id','upload',(1,2,3,4)),
+            (ttl,shares,'created_by','sharing',(7,8)),
+        ):
+            if filtered and len({row[key] for row in rows}) < 5:
+                for index in indices:
+                    suppress(metrics[index])
+                funnels[name]=dict.fromkeys(funnels[name])
     return dict(metrics=metrics,funnels=funnels,sampleActors=activity)
 
 
@@ -246,12 +330,20 @@ def project_daily():
                 conn.execute('''INSERT INTO analytics_daily(day,scope,metrics) VALUES (%s,%s,%s)
                    ON CONFLICT(day,scope) DO UPDATE SET metrics=excluded.metrics,updated_at=now()''',
                    (day.date(),str(scope) if scope else 'global',Jsonb(summary)))
+        conn.execute("DELETE FROM analytics_actor_day WHERE day<(now() AT TIME ZONE 'Europe/Kyiv')::date-35")
         conn.execute("DELETE FROM analytics_events WHERE occurred_at<now()-interval '30 days'")
+        conn.execute("INSERT INTO app_metadata(key,value) VALUES ('analytics_last_success',clock_timestamp()::text) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         conn.execute("DELETE FROM analytics_daily WHERE day<(now() AT TIME ZONE 'Europe/Kyiv')::date-180")
 
 
 @router.get('/analytics')
-def dashboard(workspaceId: UUID|None=None,days: int=Query(7,ge=1,le=30),actor: Actor=Depends(get_actor)):
+def dashboard(workspaceId: UUID|None=None,days: int=Query(7,ge=1,le=30),
+              sizeBucket: Literal['le_1_mib','le_100_mib','le_1_gib','gt_1_gib']|None=None,
+              ttlBucket: Literal['le_24h','gt_24h']|None=None,
+              role: Literal['OWNER','EDITOR','VIEWER','NO_MEMBERSHIP','UNKNOWN']|None=None,
+              actor: Actor=Depends(get_actor)):
+    if sum(value is not None for value in (sizeBucket,ttlBucket,role)) > 1:
+        raise Problem(400,'VALIDATION_FAILED','Choose one breakdown at a time.')
     end=datetime.now(timezone.utc)
     start=(datetime.now(ZoneInfo('Europe/Kyiv')).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=days-1)).astimezone(timezone.utc)
     with connection() as conn:
@@ -261,22 +353,26 @@ def dashboard(workspaceId: UUID|None=None,days: int=Query(7,ge=1,le=30),actor: A
             workspace_access(conn,actor,workspaceId,'OWNER')
         elif workspaceId and not conn.execute('SELECT 1 FROM workspaces WHERE id=%s',(workspaceId,)).fetchone():
             raise Problem(404,'NOT_FOUND','Workspace not found.')
-        summary=summarize(conn,start,end,workspaceId)
+        summary=summarize(conn,start,end,workspaceId,size=sizeBucket,ttl=ttlBucket,role=role,owner=not actor.security_admin)
+        summary['metrics'].extend(retention_metrics(conn,workspaceId,end,owner=not actor.security_admin))
         started=conn.execute("SELECT value FROM app_metadata WHERE key='analytics_started_at'").fetchone()
     started_at=datetime.fromisoformat(started['value']) if started else end
     incomplete=dropped_count()>0 or started_at>start
     suppressed=not actor.security_admin and summary['sampleActors']<5
     if suppressed:
         for metric in summary['metrics']:
-            metric.update(value=None,sampleSize=None,status='suppressed')
-            for key in ('p50','dailyActive'):
-                if key in metric:
-                    metric[key]=None
+            suppress(metric)
         summary['funnels']={name:{key:None for key in values} for name,values in summary['funnels'].items()}
         summary['sampleActors']=None
     notes=['Download links measure authorization and URL issuance, not completed byte transfers.',
            'Upload conversion requires a full 24-hour observation window; share conversion requires expiry.',
            'Read-event collection began at '+started_at.isoformat()+'.']
+    notes.append('WAU and MAU use the last 7 and 30 completed Kyiv days. Return compares the last two completed Monday-to-Monday weeks.')
+    if sizeBucket or ttlBucket or role:
+        applies = 'B02–B05 and upload funnel' if sizeBucket else 'B08–B09 and sharing funnel' if ttlBucket else 'B01 and B10'
+        notes.append(f'Breakdown applies to {applies} only. Other values cover the entire selected scope.')
+    if any(metric['status']=='suppressed' for metric in summary['metrics']) and not suppressed:
+        notes.append('Small groups in filtered metrics and retention comparisons are hidden for privacy.')
     if incomplete:
         notes.append('This period contains time before instrumentation or dropped observations; read-based metrics may be incomplete.')
     if settings.seed_demo:

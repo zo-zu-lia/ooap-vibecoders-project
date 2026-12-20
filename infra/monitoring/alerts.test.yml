@@ -53,3 +53,114 @@ tests:
             exp_annotations:
               summary: Persistent storage is filling up
               action: Inspect retention and confirmed orphan cleanup; never delete committed objects manually.
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="edge"}'
+        values: '1+0x54 0+0x4 1+0x4'
+    alert_rule_test:
+      - eval_time: 58m
+        alertname: A11AvailabilityBurnRate
+        exp_alerts: []
+      - eval_time: 59m
+        alertname: A11AvailabilityBurnRate
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: API error budget is burning at least 14.4x
+              action: Follow the A01 recovery procedure and verify recent probes.
+      - eval_time: 64m
+        alertname: A11AvailabilityBurnRate
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="edge"}'
+        values: '0+0x9 1+0x348 0'
+    alert_rule_test:
+      - eval_time: 359m
+        alertname: A11AvailabilityBurnRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: API error budget is burning at least 6x
+              action: Check availability trends and recent changes against the monthly budget.
+  - interval: 1m
+    input_series:
+      - series: 'fileflow_clamav_db_timestamp_seconds{instance="scanner"}'
+        values: '-86400+0x6 -172800+0x6'
+      - series: 'fileflow_clamav_last_success_timestamp_seconds{instance="scanner"}'
+        values: '0+60x13'
+      - series: 'analytics_events_dropped_total{instance="api"}'
+        values: '0 0 1+0x14'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: A12ClamAVSignaturesStale
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: scanner}
+            exp_annotations:
+              summary: Loaded ClamAV signatures are over a day old
+              action: Check freshclam updates and confirm that clamd reloaded the database.
+      - eval_time: 12m
+        alertname: A12ClamAVSignaturesStale
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: scanner}
+            exp_annotations:
+              summary: ClamAV signature freshness is unsafe or unknown
+              action: Restore updates and verify the active database before retrying pending scans.
+      - eval_time: 2m
+        alertname: A13AnalyticsEventsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Analytics observations were lost
+              action: Check queue and database pressure and flag incomplete reporting periods.
+      - eval_time: 13m
+        alertname: A13AnalyticsEventsDropped
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="edge"}'
+        values: '1+0x35 0 1+0x10'
+      - series: 'up{job="fileflow"}'
+        values: '1+0x47'
+      - series: 'fileflow_product_http_requests_total{job="fileflow"}'
+        values: '0+0x42 1+0x4'
+      - series: 'fileflow_product_traffic_expected'
+        values: '1+0x47'
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: A14NoProductTraffic
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: A14NoProductTraffic
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: No product requests during working hours
+              action: Verify sign-in and client access and check for scheduled closures.
+      - eval_time: 36m
+        alertname: A14NoProductTraffic
+        exp_alerts: []
+      - eval_time: 43m
+        alertname: A14NoProductTraffic
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'fileflow_product_http_requests_total{job="fileflow"}'
+        values: '0+0x36'
+      - series: 'fileflow_product_traffic_expected'
+        values: '0+0x36'
+      - series: 'probe_success{job="edge"}'
+        values: '1+0x36'
+      - series: 'up{job="fileflow"}'
+        values: '1+0x36'
+    alert_rule_test:
+      - eval_time: 36m
+        alertname: A14NoProductTraffic
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: A12ClamAVSignaturesStale
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: ClamAV signature freshness is unsafe or unknown
+              action: Restore updates and verify the active database before retrying pending scans.

@@ -28,6 +28,9 @@ def test_auth_browse_folders_and_validation(accounts):
     owner.get(f'/workspaces/{FINANCE}/items', expected=403)
     name = 'Integration '+uuid4().hex[:8]
     body = dict(parentId=ROOT_FOLDER, name=name)
+    missing_key = owner.client.post(f'/api/v1/workspaces/{WORKSPACE}/folders', json=body)
+    assert missing_key.status_code == 400
+    assert missing_key.json()['code'] == 'VALIDATION_FAILED'
     folder = owner.post(f'/workspaces/{WORKSPACE}/folders', json=body, expected=201)
     owner.post(f'/workspaces/{WORKSPACE}/folders', json=body, expected=409)
     viewer.post(f'/workspaces/{WORKSPACE}/folders', json=dict(name='denied'), expected=403)
@@ -153,6 +156,9 @@ def test_trash_recover_hold_policy_and_audit(accounts):
     assert owner.get(f'/files/{fid}')['legalHold'] is True
     admin.request('PATCH', f'/files/{fid}/legal-hold', json={'legalHold':False})
     policy = admin.get(f'/workspaces/{WORKSPACE}/policy')
+    assert owner.get(f'/workspaces/{WORKSPACE}/policy') == policy
+    owner.get(f'/workspaces/{FINANCE}/policy', expected=403)
+    owner.request('PUT', f'/workspaces/{WORKSPACE}/policy', json=policy, expected=403)
     viewer.request('PUT', f'/workspaces/{WORKSPACE}/policy', json=policy, expected=403)
     admin.request('PUT', f'/workspaces/{WORKSPACE}/policy', json=policy)
     events = admin.get('/audit-events')['items']

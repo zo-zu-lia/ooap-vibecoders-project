@@ -146,3 +146,26 @@ CREATE TABLE IF NOT EXISTS analytics_daily (
  day date NOT NULL,scope text NOT NULL,metrics jsonb NOT NULL,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(day,scope)
 );
 INSERT INTO app_metadata(key,value) VALUES ('analytics_started_at',now()::text) ON CONFLICT DO NOTHING;
+
+-- The role is the workspace membership at authorization, not a later ACL lookup.
+ALTER TABLE analytics_events ADD COLUMN IF NOT EXISTS workspace_role_at_event text
+ CHECK (workspace_role_at_event IN ('OWNER','EDITOR','VIEWER','NO_MEMBERSHIP','UNKNOWN'));
+ALTER TABLE share_links ADD COLUMN IF NOT EXISTS ttl_hours smallint CHECK (ttl_hours BETWEEN 1 AND 168);
+
+-- Keep pseudonyms separately so deletion of raw events after 30 days does not
+-- truncate the first day of a 30 *completed* local day window.
+CREATE TABLE IF NOT EXISTS analytics_actor_day (
+ day date NOT NULL, workspace_id uuid NOT NULL REFERENCES workspaces(id),
+ actor_key text NOT NULL, PRIMARY KEY (day,workspace_id,actor_key)
+);
+WITH first_run AS (
+ INSERT INTO app_metadata(key,value)
+ SELECT 'actor_day_started_at',greatest(value::timestamptz,now()-interval '30 days')::text
+ FROM app_metadata WHERE key='analytics_started_at'
+ ON CONFLICT DO NOTHING RETURNING key
+)
+INSERT INTO analytics_actor_day(day,workspace_id,actor_key)
+ SELECT DISTINCT (occurred_at AT TIME ZONE 'Europe/Kyiv')::date,workspace_id,actor_key
+ FROM analytics_events WHERE event_name='activity.authorized' AND result='SUCCESS'
+ AND workspace_id IS NOT NULL AND actor_key IS NOT NULL AND EXISTS(SELECT 1 FROM first_run)
+ ON CONFLICT DO NOTHING;

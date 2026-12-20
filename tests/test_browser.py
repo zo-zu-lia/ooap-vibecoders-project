@@ -173,7 +173,11 @@ def test_admin_analytics_and_recovery_views(browser):
         expect(page.get_by_role('heading', name='Workspace policy', exact=True)).to_be_visible()
         expect(page.get_by_role('heading', name='Legal hold', exact=True)).to_be_visible()
         page.get_by_role('button', name='Analytics', exact=True).click()
-        expect(page.locator('.metric-card')).to_have_count(12, timeout=20000)
+        expect(page.locator('.metric-card')).to_have_count(15, timeout=20000)
+        expect(page.get_by_text('Returned the following week',exact=True)).to_be_visible()
+        for value, label in [('role:VIEWER','B01 and B10'),('sizeBucket:le_1_mib','B02–B05'),('ttlBucket:le_24h','B08–B09')]:
+            page.locator('[name=analyticsBreakdown]').select_option(value)
+            expect(page.get_by_text('Breakdown applies to '+label)).to_be_visible()
         expect(page.get_by_role('heading', name='From upload to access', exact=True)).to_be_visible()
         page.get_by_role('button', name='Failed jobs', exact=True).click()
         expect(page.get_by_role('heading', name='Failed jobs', exact=True)).to_be_visible()
@@ -228,3 +232,36 @@ def test_personal_access_discovery_share_recipient_and_revocation(owner_page, br
         assert download(recipient) == content
     finally:
         recipient_context.close()
+
+
+def test_second_dex_login_revalidates_only_the_latest_session(browser):
+    """Exercise real Dex rotation with two cookie jars and no four-minute sleep."""
+    import hashlib
+    first = browser.new_context()
+    latest = browser.new_context()
+    try:
+        old, current = first.new_page(), latest.new_page()
+        login(old, 'viewer')
+        login(current, 'viewer')
+        keys = []
+        for context in (first, latest):
+            token = next(c['value'] for c in context.cookies() if c['name'] == 'fileflow_session')
+            keys.append(hashlib.sha256(token.encode()).hexdigest())
+        database_check(f"""
+from app.db import connection
+with connection() as conn:
+    conn.execute("UPDATE sessions SET identity_checked_at=now()-interval '5 minutes' WHERE id_hash = ANY(%s)", ({keys!r},))
+""")
+        with old.expect_response(lambda r: '/items' in r.url) as rejected:
+            old.get_by_role('button', name='Refresh files').click()
+        assert rejected.value.status == 401
+        expect(old.get_by_role('link', name='Sign in with your company')).to_be_visible()
+        assert old.request.get(ORIGIN + '/api/v1/me').status == 401
+        assert current.request.get(ORIGIN + '/api/v1/me').status == 200
+        current.reload()
+        expect(current.get_by_role('button', name='Refresh files')).to_be_visible()
+        login(old, 'viewer')
+        expect(old.get_by_role('button', name='Refresh files')).to_be_visible()
+    finally:
+        first.close()
+        latest.close()

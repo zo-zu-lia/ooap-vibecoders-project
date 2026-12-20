@@ -19,16 +19,14 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from .clamav import ScannerUnavailable
+
 BUCKET = os.getenv("S3_BUCKET", "fileflow")
 PART_SIZE = 8 * 1024 * 1024
 CHUNK_SIZE = 256 * 1024
 
 
 class InvalidManifest(ValueError):
-    pass
-
-
-class ScannerUnavailable(RuntimeError):
     pass
 
 
