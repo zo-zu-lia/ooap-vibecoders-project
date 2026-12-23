@@ -350,3 +350,22 @@ def test_global_twenty_active_upload_limit_and_cleanup(accounts):
                 job = db("SELECT * FROM jobs WHERE kind='CLEANUP' AND upload_id=%s", (session["uploadId"],))[0]
                 assert process(claim(job))["state"] == "DONE"
     assert db("SELECT count(*) AS count FROM upload_sessions WHERE reserved_bytes>0")[0]["count"] == baseline
+
+
+def test_stale_loaded_signatures_block_publication_until_rechecked(accounts):
+    owner = accounts["owner"]
+    session, accepted = prepared(owner)
+    pending = scan_job(session)
+    job = claim(pending)
+    assert job["id"] == pending["id"] and job["kind"] == "SCAN"
+    result = python(
+        "import time\nfrom app import clamav\nfrom app.worker import process_job\n"
+        "clamav.database_timestamp = lambda: time.time() - 48*3600\n"
+        f"process_job({job!r})\n"
+        f"with connection() as conn:\n    row=conn.execute('SELECT state,error_code FROM jobs WHERE id=%s',({job['id']!r},)).fetchone()\n"
+        "print(json.dumps(row))\n"
+    )
+    assert result == {"state": "QUEUED", "error_code": "SCANNER_UNAVAILABLE"}
+    owner.get(f"/files/{accepted['fileId']}/download-link", expected=409)
+    assert process(claim(job))["state"] == "DONE"
+    assert owner.wait_scan(session)["status"] == "READY"

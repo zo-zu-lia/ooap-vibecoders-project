@@ -48,6 +48,23 @@ managed disk encryption or MinIO KMS. Recovery archives are encrypted separately
 The SRS requirement for encrypted live storage needs host disk encryption or a
 storage KMS when preparing a production deployment.
 
+### Session revalidation
+
+Use separate demo accounts for the owner, recipient and administrator. The
+[pinned Dex version](https://github.com/dexidp/dex/blob/v2.43.1/server/handlers.go#L986-L999)
+replaces the previous refresh token when the same user signs in again to the
+same client. A second browser can therefore invalidate the first browser's
+refresh token. FileFlow checks identity again on the first request after
+240 seconds. The session also expires after 30 minutes of inactivity or
+eight hours in total.
+
+If the provider rejects a refresh grant, FileFlow revokes that session, clears
+its encrypted token and returns `401 UNAUTHENTICATED`. The browser shows the
+sign-in page. Sign in again and check the file state before repeating an action.
+The other session stays active until its own token is replaced or expires.
+An IdP timeout or outage returns `503 DEPENDENCY_UNAVAILABLE` and leaves the
+session available for another check. Access still requires a successful check.
+
 ## Everyday commands
 
 ```sh
@@ -118,7 +135,9 @@ those monitoring services.
 - Server-side OIDC sessions, CSRF protection, effective workspace/group/file
   permissions, private filename search, and append-only audit records. The
   application database role cannot rewrite or truncate audit history.
-- Resumable multipart sessions, SHA-256 verification and actual ClamAV scanning.
+- Multipart uploads with part retries, SHA-256 verification and ClamAV scanning.
+  The browser can resume completion and scan polling after all parts arrive.
+  Reloading before that point requires selecting the file again.
   Pending or rejected bytes are never downloadable. A previous clean version
   remains available while a replacement is checked.
   The maximum accepted file is **2,147,483,645 bytes (2 GiB minus 3 bytes)**.
@@ -127,15 +146,33 @@ those monitoring services.
   by three bytes. See the [upstream engine constraint](https://github.com/Cisco-Talos/clamav/blob/clamav-1.5.4/libclamav/others.c#L628-L642).
 - Immutable versions, optimistic version conflicts, idempotent completion,
   atomic quota reservation, and exact signed part lengths.
+- Owners can read their workspace policy. Only security administrators can
+  change it. Upload initiation reserves the requested bytes and returns
+  `409 QUOTA_EXCEEDED` if used, reserved and requested bytes exceed the quota.
 - Recipient-bound internal share links; only hashes are stored directly, and
   secret-bearing idempotency replies are encrypted. Signed downloads last at
   most 60 seconds; already-started transfers can continue beyond expiry.
 - Trash, restoration, retention, legal holds, confirmed storage deletion,
   durable PostgreSQL jobs, fenced leases, retries, and crash reconciliation.
-- Twelve analytics metrics and two funnels with explicit provisional or
+- Fifteen analytics metrics and two funnels with explicit provisional or
   unavailable values. Counts refer to issued links, not completed downloads.
   Owner analytics suppress small cohorts; administrators can inspect diagnostic
   counts. No file names, search text, or secret URLs enter analytics events.
+
+### Analytics filters and retention
+
+Open **Analytics** and select one breakdown. Size filters B02–B05 and the upload
+funnel, initial TTL filters B08–B09 and sharing, and role at authorization filters
+B01 and B10. Older role data is unknown. Other metrics keep the chosen scope.
+For example, use `GET /api/v1/analytics?days=7&sizeBucket=le_1_mib` as an
+administrator. Owners must also supply their own `workspaceId`.
+
+B13 shows distinct employees in the last 7 and 30 completed Kyiv days. B14
+divides those counts and B15 compares the last two complete Monday-based weeks.
+New installations display missing values until each window is complete.
+The migration populates daily pseudonyms from available activity, without
+assigning current roles to historical actions. The raw-event lifetime stays
+30 days. The daily activity table keeps the current day and 35 completed days.
 
 ## Backups and recovery checks
 
@@ -187,18 +224,49 @@ removing or moving the checkout.
 Prometheus is at **http://localhost:9090** and Alertmanager at
 **http://localhost:9093**. Metrics ports and PostgreSQL stay private. The public
 proxy blocks `/metrics`. Four targets collect application, host and edge health
-metrics. Ten alert rules cover availability, latency/errors, dependencies, jobs,
+metrics. A01–A10 cover availability, latency/errors, dependencies, jobs,
 resource pressure, disk, database, backups, TLS and missing scrapes. The TLS rule
-is inactive for the local HTTP profile. Alerts are retained in the local
-dashboard; no external messages are sent.
+is inactive for the local HTTP profile. By default alerts stay local.
+
+- A11 checks a 99.5% availability objective against the local edge probe.
+  Both 5m and 1h must burn at 14.4× for critical, both 30m and 6h at 6×
+  for warning. Each requires a full long window of one-minute records.
+- A12 checks the active ClamAV database with VERSION. At 24h check freshclam.
+  At 48h, or if the age is unknown, the worker blocks new CLEAN results.
+  Confirm the loaded version with
+  `./scripts/compose.sh exec -T antivirus sh -c 'echo VERSION | nc -w 3 127.0.0.1 3310'`.
+  If freshclam updated files before clamd started, wait for SelfCheck or request
+  a reload with the same command using RELOAD. Verify VERSION before retrying.
+- A13 checks for dropped analytics observations in the last ten minutes.
+- A14 checks for a 30-minute gap in authenticated product requests during
+  weekdays 09:30–18:00 Europe/Kyiv. The condition must persist for five minutes
+  while the API scrape and edge probe are healthy.
+
+### Optional alert webhook
+
+Use an endpoint that accepts Alertmanager JSON. Save its HTTPS URL as a
+single line in `.local/alert-webhook.url` under the private `.local` directory.
+Compose mounts this file as a secret. On Linux the container user needs read
+access to the mounted file. Keep the parent directory restricted to its owner.
+Do not put the URL in the repository, the command line or a screenshot.
+
+```sh
+./scripts/compose.sh -f compose.yaml -f compose.monitoring.yaml -f compose.webhook.yaml up -d --wait
+```
+
+The overlay sends firing and resolved notifications and suppresses warnings
+while the same alert is critical. Omit the third file and recreate Alertmanager
+to return to local-only mode. Rotate the secret by recreating Alertmanager.
+Check the receiver with a test incident before relying on it.
 
 These monitors share the host. Full host failure still requires an independent
 off-host probe and notification receiver before a production deployment.
 
 Sign in as `security@fileflow.local` and open **Failed jobs** to inspect a failed
 job. Repair the dependency first, then use Retry. Retrying creates a new fenced
-lease; it does not mark unchecked content clean. Health checks cover the API's
-dependencies and the worker's most recent successful database heartbeat.
+lease. The file stays pending until it passes verification. API readiness
+checks PostgreSQL and the storage bucket. The worker health check uses its
+most recent successful database heartbeat.
 
 ## Verification
 
@@ -213,11 +281,15 @@ dependencies and the worker's most recent successful database heartbeat.
 .venv/bin/python tests/large_upload.py
 ```
 
-Tests use real OIDC, PostgreSQL, S3 and ClamAV. Browser tests cover desktop and
-mobile flows. By default, the browser suite checks the shared accounts' request
+Tests use real OIDC, PostgreSQL, S3 and ClamAV. Each test module gets fresh
+logins to isolate the refresh grants replaced by independent browser sessions.
+The two-browser test advances the revalidation timestamp of its two local test
+sessions to exercise the four-minute boundary without waiting. Browser tests
+cover desktop and mobile flows. By default, the browser suite checks the shared accounts' request
 counts through Compose and waits for the next server minute if any account has
 used at least a third of its limit. Setting `FILEFLOW_TEST_ORIGIN` skips this
-local database check. The target must have matching demo accounts and credentials.
+rate-limit check. The integration suite needs the local Compose database and
+matching demo accounts and credentials.
 The app's rate limiter remains enabled.
 
 Worker fault tests temporarily stop the worker and restart it during fixture

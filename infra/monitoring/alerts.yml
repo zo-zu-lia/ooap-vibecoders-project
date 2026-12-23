@@ -73,9 +73,72 @@ groups:
           summary: HTTPS certificate expires within 14 days
           action: Renew and verify the certificate. Local HTTP has no TLS metric.
       - alert: A10ScrapeMissing
-        expr: up == 0
+        expr: up == 0 or absent(fileflow_product_http_requests_total{job="fileflow"})
         for: 2m
         labels: {severity: critical}
         annotations:
           summary: Monitoring cannot reach a target
           action: Check target and exporter processes. Full host loss requires an independent external monitor.
+      - alert: A12ClamAVSignaturesStale
+        expr: |
+          (time() - fileflow_clamav_db_timestamp_seconds >= 86400)
+          and (time() - fileflow_clamav_db_timestamp_seconds < 172800)
+          and (time() - fileflow_clamav_last_success_timestamp_seconds <= 300)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Loaded ClamAV signatures are over a day old
+          action: Check freshclam updates and confirm that clamd reloaded the database.
+      - alert: A12ClamAVSignaturesStale
+        expr: |
+          (time() - fileflow_clamav_db_timestamp_seconds >= 172800)
+          or (time() - fileflow_clamav_last_success_timestamp_seconds > 300)
+          or absent(fileflow_clamav_db_timestamp_seconds)
+          or absent(fileflow_clamav_last_success_timestamp_seconds)
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: ClamAV signature freshness is unsafe or unknown
+          action: Restore updates and verify the active database before retrying pending scans.
+      - alert: A13AnalyticsEventsDropped
+        expr: sum(increase(analytics_events_dropped_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Analytics observations were lost
+          action: Check queue and database pressure and flag incomplete reporting periods.
+      - alert: A14NoProductTraffic
+        expr: |
+          (sum(increase(fileflow_product_http_requests_total[30m])) == 0)
+          and (sum(fileflow_product_http_requests_total offset 30m) >= 0)
+          and (max(fileflow_product_traffic_expected) == 1)
+          and (min(probe_success{job="edge"}) == 1)
+          and (min(up{job="fileflow"}) == 1)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: No product requests during working hours
+          action: Verify sign-in and client access and check for scheduled closures.
+  # One local API observation per minute. Missing edge samples spend budget.
+  - name: fileflow-slo
+    interval: 1m
+    rules:
+      - record: fileflow:api_bad_minute
+        expr: 1 - (min(last_over_time(probe_success{job="edge"}[1m])) or vector(0))
+      - alert: A11AvailabilityBurnRate
+        expr: |
+          (sum_over_time(fileflow:api_bad_minute[1h]) >= 60 * 0.005 * 14.4)
+          and (sum_over_time(fileflow:api_bad_minute[5m]) >= 5 * 0.005 * 14.4)
+          and (count_over_time(fileflow:api_bad_minute[1h]) >= 60)
+        labels: {severity: critical}
+        annotations:
+          summary: API error budget is burning at least 14.4x
+          action: Follow the A01 recovery procedure and verify recent probes.
+      - alert: A11AvailabilityBurnRate
+        expr: |
+          (sum_over_time(fileflow:api_bad_minute[6h]) >= 360 * 0.005 * 6)
+          and (sum_over_time(fileflow:api_bad_minute[30m]) >= 30 * 0.005 * 6)
+          and (count_over_time(fileflow:api_bad_minute[6h]) >= 360)
+        labels: {severity: warning}
+        annotations:
+          summary: API error budget is burning at least 6x
+          action: Check availability trends and recent changes against the monthly budget.

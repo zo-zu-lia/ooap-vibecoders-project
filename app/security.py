@@ -144,6 +144,7 @@ def file_access(conn, actor, file_id, minimum='VIEWER', lock='share', allow_dele
     if not allow_deleted and row['purge_state']!='ACTIVE':
         raise Problem(409,'FILE_TRASHED','Restore this file from trash first.')
     row['my_role'] = role
+    row['workspace_role'] = inherited or 'NO_MEMBERSHIP'
     return row
 
 
@@ -179,12 +180,31 @@ def oidc_metadata():
         raise Problem(503,'DEPENDENCY_UNAVAILABLE','Identity provider is unavailable.')
 
 
+class RefreshRejected(Exception):
+    """The provider definitively rejected this session's refresh grant."""
+
+
 def token_request(meta, data):
     try:
         response = oidc_http('POST',internal_url(meta['token_endpoint']),'token',data={**data,'client_id':settings.oidc_client_id,
                              'client_secret':settings.oidc_client_secret},timeout=8)
+        if data['grant_type'] == 'refresh_token' and response.status_code == 400:
+            error = response.json()
+            # Dex 2.43.1 reports missing/expired refresh grants as invalid_request.
+            # Do not expire sessions on unrelated request or client errors.
+            if isinstance(error, dict) and (
+                error.get('error') == 'invalid_grant' or
+                (error.get('error') == 'invalid_request' and error.get('error_description') in (
+                    'Refresh token is invalid or has already been claimed by another client.',
+                    'Refresh token expired.',
+                ))
+            ):
+                raise RefreshRejected
         response.raise_for_status()
-        return response.json()
+        tokens = response.json()
+        if not isinstance(tokens, dict):
+            raise ValueError('Invalid token response')
+        return tokens
     except (httpx.HTTPError,ValueError):
         raise Problem(503,'DEPENDENCY_UNAVAILABLE','Identity provider could not validate the session.')
 
@@ -387,12 +407,19 @@ def get_actor(request: Request):
             # Refresh token rotation requires exclusive access and a second freshness check.
             with conn.transaction():
                 session = _active_session(conn, session_hash, lock=True)
-                if not session['identity_fresh']:
-                    _refresh_session(conn, session_hash, session)
-                accepted = _record_session_request(conn, session_hash)
-                if accepted is None:
-                    raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.')
+                try:
+                    if not session['identity_fresh']:
+                        _refresh_session(conn, session_hash, session)
+                except RefreshRejected:
+                    # Commit the revocation before returning 401. Other logins are independent.
+                    conn.execute('UPDATE sessions SET revoked_at=now(),refresh_token_encrypted=NULL WHERE id_hash=%s',
+                                 (session_hash,))
+                else:
+                    accepted = _record_session_request(conn, session_hash)
+            if accepted is None:
+                raise Problem(401,'UNAUTHENTICATED','Your session expired. Please sign in again.')
     request.state.actor_id = accepted['user_id']
+    request.state.authenticated = True
     if accepted['hits'] > settings.rate_limit:
         raise Problem(429,'RATE_LIMITED','Too many requests. Please try again shortly.')
     return Actor(accepted['user_id'],accepted['email'],accepted['display_name'],

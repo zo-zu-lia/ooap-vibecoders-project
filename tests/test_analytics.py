@@ -39,7 +39,10 @@ def test_analytics_access_and_incomplete_observation_windows(accounts):
         assert all(m['value'] is None and m['status']=='suppressed' for m in scoped['metrics'])
         assert all(f['matureSteps'] is None for f in scoped['funnels'].values())
     summary=admin.get('/analytics',params={'days':7})
-    assert [m['id'] for m in summary['metrics']]==[f'B{i:02d}' for i in range(1,13)]
+    assert [m['id'] for m in summary['metrics']]==[f'B{i:02d}' for i in range(1,16)]
+    assert admin.get('/analytics',params={'sizeBucket':'le_1_mib'})['metrics'][1]['id']=='B02'
+    admin.get('/analytics',params={'role':'EDITOR','ttlBucket':'gt_24h'},expected=400)
+    admin.get('/analytics',params={'sizeBucket':'unbounded'},expected=400)
     assert summary['quality']['isSynthetic'] is True
     assert summary['quality']['notes']
     assert summary['period']['timezone']=='Europe/Kyiv'
@@ -75,15 +78,15 @@ with connection(autocommit=True) as conn:
         actions[hashlib.sha256(key.encode()).hexdigest()] = row['action']
     deadline = time.monotonic() + 5
     while True:
-        events = conn.execute('''SELECT operation_key, workspace_id FROM analytics_events
+        events = conn.execute('''SELECT operation_key, workspace_id, workspace_role_at_event FROM analytics_events
             WHERE event_name='activity.authorized' AND result='SUCCESS'
               AND operation_key = ANY(%s)''', (list(actions),)).fetchall()
         if len(events) == len(actions) or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    print(json.dumps({{actions[e['operation_key']]: e['workspace_id'] for e in events}}, default=str))
+    print(json.dumps({{actions[e['operation_key']]: [e['workspace_id'],e['workspace_role_at_event']] for e in events}}, default=str))
 """)
-        assert activity == {'UPLOAD_INITIATED': WORKSPACE, 'SHARE_RESOLVED': WORKSPACE}
+        assert activity == {'UPLOAD_INITIATED': [WORKSPACE,'OWNER'], 'SHARE_RESOLVED': [WORKSPACE,'NO_MEMBERSHIP']}
     finally:
         owner.request('DELETE', f'/share-links/{share["id"]}', expected=204)
         owner.request('DELETE', f'/files/{file_id}', expected=204)
@@ -142,6 +145,11 @@ with connection() as conn:
             record_event(conn,event_name='share.resolve_succeeded',actor_id=recipient,workspace_id=wid,resource_id=link,
                 operation_id=uuid4(),occurred_at=created_at+timedelta(minutes=30))
     result=summarize(conn,started-timedelta(minutes=1),observed_at,wid)
+    conn.execute("UPDATE upload_sessions SET size_bytes=1048577 WHERE workspace_id=%s AND version_no=1",(wid,))
+    conn.execute("UPDATE share_links SET ttl_hours=25 WHERE file_id=%s AND revoked_at IS NOT NULL",(file,))
+    result['small']=summarize(conn,started-timedelta(minutes=1),observed_at,wid,size='le_1_mib')['funnels']['upload']
+    result['long']=summarize(conn,started-timedelta(minutes=1),observed_at,wid,ttl='gt_24h')['funnels']['sharing']
+    result['private']=summarize(conn,started-timedelta(minutes=1),observed_at,wid,ttl='gt_24h',owner=True)['metrics'][7]
     result['downloadObservations']=conn.execute("SELECT count(*) AS n FROM analytics_events WHERE workspace_id=%s AND event_name='download.link_issued'",(wid,)).fetchone()['n']
     conn.rollback()
 print(json.dumps(result))
@@ -161,6 +169,9 @@ print(json.dumps(result))
         created=6,attempted=5,resolved=4,mature=5,provisional=1,
         matureSteps=dict(created=5,attempted=4,resolved=3),
     )
+    assert result['small']['initiated']==10 and result['small']['matureSteps']['linkIssued']==2
+    assert result['long']['created']==1 and result['long']['resolved']==0
+    assert result['private']['status']=='suppressed' and result['private']['value'] is None
     assert result['downloadObservations']==3,'Ten replays must count as one issuance event'
 
 
@@ -182,6 +193,7 @@ def test_share_resolution_events_use_the_expiry_check_time(monkeypatch):
     monkeypatch.setattr(core,'lock_workspace',Mock())
     monkeypatch.setattr(core,'now',lambda: checked_at)
     monkeypatch.setattr(core,'audit',Mock())
+    monkeypatch.setattr(core,'workspace_role',Mock(return_value=None))
     monkeypatch.setattr(uploads,'download_for_file',Mock(return_value={}))
     record=Mock()
     enqueue=Mock()
@@ -208,6 +220,10 @@ def test_operational_metrics_keep_labels_bounded(accounts):
     assert 'fileflow_http_requests_total' in metrics
     assert 'fileflow_http_request_duration_seconds_bucket' in metrics
     assert 'le="0.7"' in metrics
+    assert 'fileflow_product_http_requests_total ' in metrics
+    assert 'fileflow_clamav_db_timestamp_seconds ' in metrics
+    assert 'fileflow_clamav_last_success_timestamp_seconds ' in metrics
+    assert 'fileflow_analytics_last_success_timestamp_seconds ' in metrics
     assert 'fileflow_jobs_oldest_unfinished_age_seconds' in metrics
     assert 'fileflow_jobs_failed_total' in metrics
     assert 'fileflow_db_connection_budget' in metrics
@@ -215,3 +231,45 @@ def test_operational_metrics_keep_labels_bounded(accounts):
     assert WORKSPACE not in metrics
     assert '@fileflow.local' not in metrics
     assert 'X-Amz-Signature' not in metrics
+
+
+@pytest.mark.integration
+def test_retention_calendar_windows_distinct_roles_and_privacy(accounts):
+    result=database_check("""
+import json
+from app.analytics import KYIV,record_event,retention_metrics,summarize
+from datetime import datetime,timedelta
+from uuid import uuid4
+from app.db import connection
+with connection() as conn:
+    # Completed weeks include a Kyiv daylight saving change. No real user data.
+    end=datetime(2026,3,30,12,tzinfo=KYIV)
+    midnight=end.replace(hour=0)
+    wid,other=uuid4(),uuid4()
+    for workspace in (wid,other):
+        conn.execute("INSERT INTO workspaces(id,name,quota_bytes) VALUES (%s,%s,100000)",(workspace,str(workspace)))
+    people=[uuid4() for _ in range(20)]
+    for days,ids in [(30,people),(14,people[:12]),(7,people[6:16]),(1,people[6:16]),(0,people)]:
+        for actor in ids:
+            record_event(conn,'activity.authorized',actor,wid,operation_id=uuid4(),role='EDITOR' if days==7 else 'VIEWER',
+                         occurred_at=midnight-timedelta(days=days))
+    for actor in people:
+        record_event(conn,'activity.authorized',actor,other,operation_id=uuid4(),role='OWNER',occurred_at=midnight-timedelta(days=20))
+    record_event(conn,'search.executed',people[7],wid,operation_id=uuid4(),result_bucket='zero',
+                 role='EDITOR',occurred_at=midnight-timedelta(days=7))
+    conn.execute("UPDATE app_metadata SET value=%s WHERE key='actor_day_started_at'",(midnight.isoformat(),))
+    partial=retention_metrics(conn,wid,end,owner=False)
+    conn.execute("UPDATE app_metadata SET value=%s WHERE key='actor_day_started_at'",((midnight-timedelta(days=30)).isoformat(),))
+    full=retention_metrics(conn,wid,end,owner=True)
+    private=retention_metrics(conn,other,end,owner=True)
+    filtered=summarize(conn,midnight-timedelta(days=15),end,wid,role='EDITOR')
+    print(json.dumps(dict(full=full,partial=partial,private=private,filtered=filtered['metrics'])))
+    conn.rollback()
+""")
+    wau,ratio,returned=result['full']
+    assert (wau['weeklyActive'],wau['monthlyActive'])==(10,20)
+    assert ratio['value']==50 and ratio['sampleSize']==20
+    assert returned['value']==50 and returned['sampleSize']==12
+    assert all(m['value'] is None for m in result['partial'])
+    assert result['private'][0]['monthlyActive'] is None
+    assert result['filtered'][0]['value']==10 and result['filtered'][9]['value']==100

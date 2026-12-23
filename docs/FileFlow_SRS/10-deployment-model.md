@@ -217,11 +217,11 @@ flowchart LR
     A["ALB / ACM TLS"]
     subgraph VPC["AWS VPC eu-west-1"]
         subgraph ZA["AZ A"]
-            X["API task / Worker task"]
+            X["API task<br/>Worker task із ClamAV і freshclam"]
             P[("RDS PostgreSQL primary")]
         end
         subgraph ZB["AZ B"]
-            Y["API task / Worker task"]
+            Y["API task<br/>Worker task із ClamAV і freshclam"]
             S[("RDS PostgreSQL synchronous standby")]
         end
     end
@@ -243,4 +243,6 @@ flowchart LR
     F -.-> O
 ```
 
-Порядок міграції. Спершу перевірити IAM, sandboxed download і CORS у test bucket, потім перенести PostgreSQL у RDS Multi-AZ та об’єкти в S3 з перевіркою контрольних сум і відповідності object keys. Перед перемиканням призупинити записи й видачу нових PUT/GET, довести до кінця або скасувати відкриті multipart-сесії та звірити фінальну дельту. Після перемикання перевірити автоматичний failover RDS, повторний claim під час втрати worker, втрату AZ і NFR-02/NFR-10. Браузер передає частини через signed PUT до S3. Для скачування API видає CloudFront signed GET зі строком ≤60 с після чинної перевірки ACL/CLEAN. CloudFront з OAC читає приватні об’єкти й видає їх з окремого домену з вимкненим кешуванням та заголовками T13. Для браузера немає прямого дозволу читати S3. Перед promotion перевірити disposition, MIME, CSP, CORS і строк дії GET. Окремий резервний акаунт і probes залишаються частиною DR. [RDS Multi-AZ instance deployments](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html) · [CloudFront signed URLs](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-urls.html) · [Gliffy, приклад інфраструктурної діаграми](https://www.gliffy.com/blog/aws-architecture-diagram-examples).
+У кожній зоні заплановано окремий контейнер ClamAV поруч із worker у тій самій ECS task. Freshclam оновлюватиме сигнатури, а [A12](./12-monitoring-alerting-model.md#3-пороги-критичність-і-дії) контролюватиме вік бази, яку завантажив кожен clamd. Якщо сканер недоступний, вік бази невідомий або становить ≥48 год, worker не присвоює CLEAN. Під час тесту втрати зони перевірити, що worker в іншій зоні після завершення lease повторно бере задачу і публікує результат лише після успішного сканування.
+
+**Порядок міграції.** Спершу перевірити IAM, sandboxed download і CORS у test bucket, потім перенести PostgreSQL у RDS Multi-AZ та об’єкти в S3 з перевіркою контрольних сум і відповідності object keys. Перед перемиканням призупинити записи й видачу нових PUT/GET, довести до кінця або скасувати відкриті multipart-сесії та звірити фінальну дельту. Після перемикання перевірити автоматичний failover RDS, повторний claim під час втрати worker, втрату AZ і NFR-02/NFR-10. Браузер передає частини через signed PUT до S3. Для скачування API видає CloudFront signed GET зі строком ≤60 с після чинної перевірки ACL/CLEAN. CloudFront з OAC читає приватні об’єкти й видає їх з окремого домену з вимкненим кешуванням та заголовками T13. Для браузера немає прямого дозволу читати S3. Перед promotion перевірити disposition, MIME, CSP, CORS і строк дії GET. Окремий резервний акаунт і probes залишаються частиною DR. [RDS Multi-AZ instance deployments](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html) · [CloudFront signed URLs](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-urls.html) · [Gliffy, приклад інфраструктурної діаграми](https://www.gliffy.com/blog/aws-architecture-diagram-examples).

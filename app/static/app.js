@@ -92,6 +92,11 @@ async function api(path, options = {}) {
       throw new Error('Unable to reach FileFlow. Check your connection and try again.');
     }
     if (response.ok) return response.status === 204 ? null : response.json();
+    // Boot checks /me once and displays the sign-in page. Never replay the failed action.
+    if (response.status === 401 && state.me) {
+      state.me = null;
+      location.reload();
+    }
     const problem = await response.json().catch(() => ({}));
     if (safeRetry && attempt < retries && [429, 502, 503, 504].includes(response.status)) {
       await sleep(Math.min(30000, Math.max(800 * 2 ** attempt, Number(response.headers.get('Retry-After') || 0) * 1000))); continue;
@@ -569,6 +574,13 @@ async function renderAnalytics() {
   if (generation !== state.loadGeneration) return;
   const scope = el('select', { name: 'analyticsWorkspace', 'aria-label': 'Analytics workspace' }, isAdmin() && el('option', { value: '' }, 'All workspaces'), (spaces.items || spaces).map(ws => el('option', { value: ws.id, selected: !isAdmin() && ws.id === state.workspace?.id }, ws.name)));
   const days = el('select', { name: 'analyticsDays', 'aria-label': 'Analytics period' }, el('option', { value: '7' }, 'Last 7 days'), el('option', { value: '30' }, 'Last 30 days'));
+  const breakdown = el('select', { name: 'analyticsBreakdown', 'aria-label': 'Analytics breakdown' },
+    el('option', { value: '' }, 'All activity'),
+    ...[
+      ['Upload size · B02–B05', 'sizeBucket', [['le_1_mib', 'Up to 1 MiB'], ['le_100_mib', 'Over 1 to 100 MiB'], ['le_1_gib', 'Over 100 MiB to 1 GiB'], ['gt_1_gib', 'Over 1 GiB']]],
+      ['Share lifetime · B08–B09', 'ttlBucket', [['le_24h', 'Up to 24 hours'], ['gt_24h', 'Over 24 hours']]],
+      ['Workspace role · B01, B10', 'role', [['OWNER', 'Owner'], ['EDITOR', 'Editor'], ['VIEWER', 'Viewer'], ['NO_MEMBERSHIP', 'No membership'], ['UNKNOWN', 'Unknown role']]]
+    ].map(([label, key, options]) => el('optgroup', { label }, options.map(([id, text]) => el('option', { value: key + ':' + id }, text)))));
   const body = el('div');
   let requestGeneration = 0;
   async function refresh() {
@@ -576,17 +588,33 @@ async function renderAnalytics() {
     body.replaceChildren(empty('Loading activity…', 'Calculating activity for this period.', 'clock'));
     const query = new URLSearchParams({ days: days.value });
     if (scope.value) query.set('workspaceId', scope.value);
+    if (breakdown.value) {
+      const [key, value] = breakdown.value.split(':');
+      query.set(key, value);
+    }
     const data = await api(`/analytics?${query}`);
     if (generation !== state.loadGeneration || current !== requestGeneration) return;
     const quality = data.quality || {};
-    const notes = [...(quality.notes || [])];
-    if (quality.isSynthetic) notes.unshift('This period includes synthetic development or test activity.');
-    if (quality.incomplete) notes.unshift('Some activity is not available for this period.');
-    if (data.privacySuppressed) notes.unshift('Totals are hidden because this scope has fewer than five distinct participants.');
+    const warnings = [
+      quality.isSynthetic && 'Synthetic test traffic included.',
+      quality.incomplete && 'Some activity is missing for this period.',
+      data.privacySuppressed && 'Totals hidden for fewer than five participants.',
+    ].filter(Boolean);
+    const focus = (quality.notes || []).find(note => note.startsWith('Breakdown applies to '));
+    const info = el('div', { class: 'info-strip analytics-info' }, icon('clock'),
+      el('div', {}, date(data.period.start) + ' – ' + date(data.period.end) + ' · ' + data.period.timezone,
+        focus && el('div', {}, focus),
+        warnings.length > 0 && el('div', { class: 'small' }, warnings.join(' ')),
+        el('details', {}, el('summary', {}, 'Measurement and privacy notes'),
+          (quality.notes || []).filter(note => note !== focus).map(note => el('p', {}, note)))));
     const metrics = el('div', { class: 'metric-grid' }, (data.metrics || []).map(metric => {
       let value = metric.value === null || metric.value === undefined ? metric.status === 'suppressed' ? 'Private' : 'Unavailable' : typeof metric.value === 'number' ? metric.value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : String(metric.value);
-      const unit = metric.value === null || metric.value === undefined ? '' : ({ percent: '%', seconds: 's', count: '' }[metric.unit] ?? metric.unit);
-      return el('article', { class: 'panel metric-card' }, el('div', { class: 'metric-label' }, metric.label), el('div', { class: `metric-value ${metric.value === null || metric.value === undefined ? 'missing' : ''}` }, value, unit && el('span', {}, unit)), el('p', { class: 'muted small' }, `${metric.id} · ${metric.status || 'observed'}${metric.sampleSize !== undefined && metric.sampleSize !== null ? ` · ${metric.sampleSize} samples` : ''}`));
+      if (metric.id === 'B13' && metric.status !== 'suppressed') {
+        const people = n => n == null ? '—' : n.toLocaleString();
+        value = people(metric.weeklyActive) + ' / ' + people(metric.monthlyActive);
+      }
+      const unit = metric.id === 'B13' || metric.value === null || metric.value === undefined ? '' : ({ percent: '%', seconds: 's', count: '' }[metric.unit] ?? metric.unit);
+      return el('article', { class: 'panel metric-card' }, el('div', { class: 'metric-label' }, metric.label), el('div', { class: `metric-value ${metric.value === null || metric.value === undefined ? 'missing' : ''}` }, value, unit && el('span', {}, unit === 'people' && metric.value === 1 ? 'person' : unit)), el('p', { class: 'muted small' }, `${metric.id} · ${metric.status || 'observed'}${metric.sampleSize !== undefined && metric.sampleSize !== null ? ` · ${metric.sampleSize} ${metric.sampleSize === 1 ? 'sample' : 'samples'}` : ''}`));
     }));
     function funnel(title, dataPoints, rows) {
       const formatCount = count => count == null ? '—' : Number(count).toLocaleString();
@@ -596,10 +624,10 @@ async function renderAnalytics() {
       return el('section', { class: 'panel admin-card' }, el('h2', {}, title),
         el('p', { class: 'muted small' }, cohort), el('div', { class: 'funnel' }, steps));
     }
-    body.replaceChildren(el('div', { class: 'info-strip' }, icon('clock'), el('div', {}, `${date(data.period?.start)} – ${date(data.period?.end)} · ${data.period?.timezone || 'Europe/Kyiv'}`, el('div', { class: 'small' }, `Updated ${date(data.updatedAt)}. Download links issued measure access requests, not completed downloads.`))), ...notes.map(note => el('p', { class: 'callout' }, note)), metrics, el('div', { class: 'admin-grid analytics-funnels' }, funnel('From upload to access', data.funnels?.upload, [['initiated', 'Upload initiated'], ['committed', 'Version committed'], ['ready', 'Passed verification'], ['linkIssued', 'Download link issued']]), funnel('From sharing to access', data.funnels?.sharing, [['created', 'Share link created'], ['attempted', 'Access attempted'], ['resolved', 'Access granted']])));
+    body.replaceChildren(info, metrics, el('div', { class: 'admin-grid analytics-funnels' }, funnel('From upload to access', data.funnels?.upload, [['initiated', 'Upload initiated'], ['committed', 'Version committed'], ['ready', 'Passed verification'], ['linkIssued', 'Download link issued']]), funnel('From sharing to access', data.funnels?.sharing, [['created', 'Share link created'], ['attempted', 'Access attempted'], ['resolved', 'Access granted']])));
   }
-  scope.addEventListener('change', () => run(refresh)); days.addEventListener('change', () => run(refresh));
-  $('#main').replaceChildren(heading('Workspace activity', 'Understand how files move through your team.', [button('Refresh', refresh, { icon: 'refresh' })]), el('div', { class: 'form-row analytics-controls' }, field('Scope', scope), field('Period', days)), body);
+  for (const input of [scope, days, breakdown]) input.addEventListener('change', () => run(refresh));
+  $('#main').replaceChildren(heading('Workspace activity', 'Understand how files move through your team.', [button('Refresh', refresh, { icon: 'refresh' })]), el('div', { class: 'form-row analytics-controls' }, field('Scope', scope), field('Period', days), field('Breakdown', breakdown)), body);
   await refresh();
 }
 

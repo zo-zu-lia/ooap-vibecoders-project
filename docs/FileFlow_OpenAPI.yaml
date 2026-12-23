@@ -5,7 +5,7 @@ info:
   title: FileFlow — внутрішній корпоративний файловий сервіс
   version: 1.1.0
   description: REST API FileFlow для роботи з файлами, версіями, правами доступу й аналітикою в межах однієї компанії.
-    Для доступу потрібна корпоративна BFF-сесія.
+    Для доступу потрібна корпоративна BFF-сесія. Якщо IdP відхилив refresh token, ця сесія завершується з 401. Тимчасовий збій перевірки дає 503.
     Вміст файлів передається безпосередньо до приватного S3-сумісного сховища за короткоживучими підписаними URL.
     Усі URL, домени й ідентифікатори в прикладах вигадані.
     Локальний ClamAV обмежує файл до 2147483645 байтів (2 GiB мінус 3 байти).
@@ -211,7 +211,7 @@ paths:
       tags:
       - Workspace
       summary: Прочитати політику простору
-      description: Керівник простору бачить чинні значення квоти та retention.
+      description: Власник читає квоту та строк зберігання свого простору. SECURITY_ADMIN може читати політику будь-якого простору.
       operationId: get_workspaces_workspaceId_policy
       responses:
         '503':
@@ -1360,6 +1360,7 @@ paths:
     get:
       tags: [Analytics]
       summary: Отримати метрики та воронки за період
+      description: Доступний один розріз за запит. B13–B15 використовують завершені календарні вікна Europe/Kyiv незалежно від days.
       operationId: get_analytics
       parameters:
       - name: workspaceId
@@ -1370,6 +1371,18 @@ paths:
         in: query
         description: Кількість календарних днів у Europe/Kyiv включно з поточним.
         schema: {type: integer, minimum: 1, maximum: 30, default: 7}
+      - name: sizeBucket
+        in: query
+        description: Інтервал розміру файла для B02–B05 і воронки завантаження.
+        schema: {type: string, enum: [le_1_mib, le_100_mib, le_1_gib, gt_1_gib]}
+      - name: ttlBucket
+        in: query
+        description: Початковий строк дії посилання для B08–B09 і воронки поширення.
+        schema: {type: string, enum: [le_24h, gt_24h]}
+      - name: role
+        in: query
+        description: Роль у просторі під час події для B01 і B10.
+        schema: {type: string, enum: [OWNER, EDITOR, VIEWER, NO_MEMBERSHIP, UNKNOWN]}
       responses:
         '200':
           description: OWNER вказує власний простір. Для менш ніж п’яти активних працівників значення приховано. SECURITY_ADMIN може вибрати простір або отримати загальні показники без цього обмеження.
@@ -1416,7 +1429,7 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: Унікальний ключ запиту (UUID); відповідь повторюється протягом 24 годин для того ж запиту.
+      description: Унікальний ключ запиту (UUID). Кеш відповіді діє до 24 годин за чинних прав. Повтор створення відкликаного чи простроченого посилання повертає 409 SHARE_REVOKED.
       schema:
         type: string
         format: uuid
@@ -1710,7 +1723,7 @@ components:
                 requestId: c55b68c2-3f52-453b-91db-3f3b1718570a
                 retryable: false
     ServiceUnavailable:
-      description: Тимчасово недоступна залежність; безпечний повтор дозволено.
+      description: Збій залежності, зокрема IdP під час повторної перевірки сесії. Повторювати лише безпечну або ідемпотентну операцію.
       content:
         application/problem+json:
           schema:
@@ -1783,8 +1796,8 @@ components:
               items: {type: string}
         metrics:
           type: array
-          minItems: 12
-          maxItems: 12
+          minItems: 15
+          maxItems: 15
           items:
             $ref: '#/components/schemas/AnalyticsMetric'
         funnels:
@@ -1799,12 +1812,14 @@ components:
       type: object
       required: [id, label, value, unit, sampleSize, status]
       properties:
-        id: {type: string, enum: [B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12]}
+        id: {type: string, enum: [B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12, B13, B14, B15]}
         label: {type: string}
         value: {type: number, nullable: true}
         unit: {type: string, enum: [people, count, percent, seconds]}
         sampleSize: {type: integer, minimum: 0, nullable: true}
         status: {type: string, enum: [observed, provisional, unavailable, suppressed]}
+        weeklyActive: {type: integer, minimum: 0, nullable: true, description: B13 WAU за 7 завершених діб. Дублюється у value.}
+        monthlyActive: {type: integer, minimum: 0, nullable: true, description: B13 MAU за 30 завершених діб.}
         dailyActive: {type: integer, minimum: 0, nullable: true, description: Активні працівники за поточну добу для B01.}
         p50: {type: number, nullable: true, description: Медіана часу до READY для B05.}
     UploadFunnel:

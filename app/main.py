@@ -39,7 +39,7 @@ async def lifespan(app):
         close_pool()
 
 
-app = FastAPI(title='FileFlow',version='1.0.0',lifespan=lifespan,docs_url=None,redoc_url=None)
+app = FastAPI(title='FileFlow',version='1.1.0',lifespan=lifespan,docs_url=None,redoc_url=None)
 
 
 @app.middleware('http')
@@ -54,6 +54,7 @@ async def security_headers(request, call_next):
         if request.url.path.startswith('/api/v1/'):
             route=getattr(request.scope.get('route'),'path','unmatched')
             observability.observe_http(route,request.method,status,time.perf_counter()-started)
+            observability.observe_product_request(route,request.method,getattr(request.state,'authenticated',False))
             analytics.observe_request(request,status)
     response.headers['X-Request-ID'] = request.state.request_id
     response.headers['X-Content-Type-Options'] = 'nosniff'

@@ -1,0 +1,17 @@
+route:
+  receiver: fileflow-webhook
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: fileflow-webhook
+    webhook_configs:
+      - url_file: /run/secrets/alert_webhook
+        send_resolved: true
+        http_config:
+          follow_redirects: false
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [alertname]

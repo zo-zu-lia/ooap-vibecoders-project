@@ -73,6 +73,7 @@ erDiagram
     }
     UPLOAD_SESSIONS {
         uuid id PK
+        uuid workspace_id FK
         uuid folder_id FK
         uuid file_id FK
         uuid actor_id FK
@@ -90,7 +91,9 @@ erDiagram
         uuid id PK
         uuid file_id FK
         uuid recipient_user_id FK
+        uuid created_by FK
         string secret_hash UK
+        int ttl_hours
         datetime expires_at
         datetime revoked_at
     }
@@ -140,6 +143,7 @@ erDiagram
         uuid user_id FK
         string csrf_token
         string refresh_token_encrypted
+        datetime identity_checked_at
         datetime last_seen_at
         datetime expires_at
         datetime revoked_at
@@ -147,6 +151,8 @@ erDiagram
     JOBS {
         uuid id PK
         uuid upload_id FK
+        uuid target_id
+        bigint generation
         string kind
         string state
         int attempts
@@ -159,6 +165,8 @@ erDiagram
         string operation PK
         uuid key PK
         string request_hash
+        jsonb response
+        string response_encrypted
         int status
         datetime expires_at
     }
@@ -185,7 +193,7 @@ erDiagram
 | `principals` | Єдиний FK для користувача або групи; CHECK взаємовиключних `user_id`/`idp_group_key`, унікальна група в межах issuer. |
 | `principal_members` | Членство користувача в групі зі складеним первинним ключем. Вкладені групи не підтримуються. Синхронізація змінює ACL revision відповідних просторів. |
 | `memberships` | Роль `VIEWER/EDITOR/OWNER` у просторі; PK `(workspace_id, principal_id)`. Глобальна `SECURITY_ADMIN` не дає файлового гранту. |
-| `sessions` | Хеш session ID, `csrf_token`, необов’язковий `refresh_token_encrypted`, `last_seen_at`, `expires_at`, `revoked_at`; індекс за користувачем. |
+| `sessions` | Хеш session ID, `csrf_token`, необов’язковий `refresh_token_encrypted`, час перевірки особи `identity_checked_at`, `last_seen_at`, `expires_at`, `revoked_at`; індекс за користувачем. |
 | `workspaces` | Політика й облік квоти; `used_bytes >= 0`, `reserved_bytes >= 0`, `retention_days` від 1 до 365. Зменшення квоти нижче зайнятого й зарезервованого обсягу відхиляється. |
 | `folders` | Дерево одного workspace; батько того самого workspace, цикли заборонені. Унікальна нормалізована назва серед дітей, з окремою перевіркою кореня. |
 | `files` | Логічний файл, номер останньої зарезервованої версії, `deleted_at`, `purge_at`, `legal_hold`. Стани `ACTIVE/TRASHED/PURGING/PURGED`. |
@@ -193,14 +201,14 @@ erDiagram
 | `storage_objects` | Один фізичний об'єкт: випадковий `object_key`, розмір і SHA-256. Restore може посилатися на той самий об'єкт у межах одного файла. Міжфайлової дедуплікації немає. |
 | `upload_sessions` | Автор, ціль, очікуваний номер версії, manifest, резерв і результат. Внутрішні `INITIATING` та `COMPLETING` підтримують відновлення; публічний статус визначає [OpenAPI](../FileFlow_OpenAPI.yaml). |
 | `file_permissions` | PK `(file_id, user_id)`, роль `VIEWER/EDITOR`. Видалення правила не скасовує незалежний membership. |
-| `share_links` | Адресат, автор, хеш токена, TTL і revoke. Токен не записується відкритим текстом у таблицю або лог. |
+| `share_links` | Адресат, автор, хеш токена, початковий строк `ttl_hours` для нових посилань, час завершення дії і відкликання. Токен не записується відкритим текстом у таблицю або лог. |
 | `jobs` | `COMPLETE/SCAN/PURGE/CLEANUP`, стани `QUEUED/RUNNING/DONE/FAILED`, до 3 спроб на цикл. Унікальний ключ `(kind,target_id,generation)`; lease із fencing token. |
 | `idempotency_records` | PK `(actor_id,operation,key)`; хеш запиту, HTTP-статус і відповідь. Чутливі відповіді шифруються. Complete додатково зберігає ключ і хеш у власній upload-сесії. |
 | `audit_events` | Append-only, унікальний `effect_key` для повторюваних фонових дій. Індекси `(created_at,id)` та `(workspace_id,created_at)`. |
 
 Складені FK `(folder_id,workspace_id)` захищають належність файла й upload до простору. Для батьківської папки діє такий самий складений FK. Зв’язок із версією та об’єктом також перевіряє застосунок під час транзакції. Черга використовує індекс `(state,next_run_at)`; lookup CLEAN-версій — `(file_id,scan_status,version_no)`.
 
-Службові таблиці `oidc_states` та `rate_limits` підтримують вхід і ліміти. `app_metadata` зберігає прапори ініціалізації; `observability_scans` та `observability_job_failures` — стійкі лічильники. `analytics_events` і `analytics_daily` описані в [моделі аналітики](./11-analytics-model.md).
+Службові таблиці `oidc_states` та `rate_limits` підтримують вхід і ліміти. `app_metadata` зберігає прапори ініціалізації; `observability_scans` та `observability_job_failures` — стійкі лічильники. `analytics_events`, `analytics_actor_day` і `analytics_daily` описані в [моделі аналітики](./11-analytics-model.md).
 
 ## 4. Атомарність і consistency
 
@@ -238,7 +246,7 @@ erDiagram
 | Share links / Restricted | PostgreSQL із хешем, BFF; токен у адресата | TTL 1–168 год; expiry/revoke закриває resolve. Метадані й хеш лишаються в БД | Через 30 днів від expiry/revoke прибрати хеш і службові поля. Backend. |
 | Кеш ідемпотентності / Restricted | PostgreSQL, BFF | 24 год; загальний прострочений запис прибирається при зверненні до ключа. Секретна відповідь шифрується | Додати періодичний cleanup; зберегти окремий інваріант «одна версія на upload». Backend. |
 | Аудит / Restricted | PostgreSQL, security admin | Append-only. Ротація аудиту ще не налаштована | 365 днів від події, окремий механізм контрольованого видалення; зафіксований hold для розслідування. Security admin. |
-| Події аналітики / Confidential; агрегати / Internal | PostgreSQL, сервісні ролі для сирих подій. OWNER і security admin отримують агрегати в межах дозволеного scope | 30 днів від події, добові агрегати 180 днів від дати. Очищення в циклі проєкції | Цільова псевдонімізована проєкція `actor_day` зберігається 35 діб під службовою роллю. В агрегатах відсутні ідентифікатори працівників і файлів. Власник аналітики. |
+| Події аналітики / Confidential; агрегати / Internal | PostgreSQL, сервісні ролі для сирих подій. OWNER і security admin отримують агрегати в межах дозволеного scope | Сирі події за 30 днів, псевдоніми `analytics_actor_day` за 35 завершених діб і поточну, добові агрегати за 180 днів. Очищення в циклі проєкції | Обмежити доступ до псевдонімів окремою службовою роллю. Аналітики отримують тільки підсумки без ID працівників та файлів. |
 | Операційні логи й метрики / Internal | Docker і Prometheus, оператори | API/worker `json-file` 10 MiB × 3; TSDB 30 діб, ліміт 1 GB | 14 днів для централізованих логів після їхнього підключення. Operations. |
 | Recovery sets / Restricted | Зашифровані локальні архіви, operations | 30 діб; ротація після успішного створення архіву. Ключ зберігається окремо від off-host копії під час її перенесення | Налаштувати off-host зберігання; перед публікацією restore звірити purge/revoke і анулювати сесії. Operations + security admin. |
 
@@ -253,4 +261,4 @@ erDiagram
 - Expiry токенів/сесій працює навіть без cleanup; cleanup відповідає лише за фізичне прибирання.
 - Тести перевіряють блокування видалення через legal hold, відновлення до `purge_at` та відмову в новому hold і відновленні після переходу в `PURGING`. Одночасний запуск цих операцій залишається окремим сценарієм R13. Під час пробного відновлення резервної копії скрипт анулює відновлені сесії.
 
-Квота, lease fencing, cleanup, hold і безпечний повтор complete мають інтеграційне покриття. [Worker tests](../../tests/test_worker_integration.py) · [Локальний звіт](../VERIFICATION.md#verification-on-2026-12-12).
+Квота, lease fencing, cleanup, hold і безпечний повтор complete мають інтеграційне покриття. [Worker tests](../../tests/test_worker_integration.py) · [Локальний звіт](../VERIFICATION.md#verification-on-2026-12-22).

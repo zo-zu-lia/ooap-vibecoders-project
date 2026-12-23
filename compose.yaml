@@ -86,6 +86,8 @@ services:
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
   antivirus:
+    environment:
+      TZ: UTC
     image: clamav/clamav:stable_base@sha256:7769870154c74ce31b0047dd8771e81f7c4269278bc005782e9e419e4922c73d
     volumes:
       - avdata:/var/lib/clamav

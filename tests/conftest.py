@@ -151,8 +151,10 @@ class API:
         return self.wait_scan(session)
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope='module')
 def accounts():
+    # Dex replaces a user's previous refresh grant on each independent browser login.
+    # Give each suite its own logins, including the long-running worker fault tests.
     clients = {role: API(role) for role in ('owner','editor','viewer','security','finance')}
     yield clients
     for api in clients.values():

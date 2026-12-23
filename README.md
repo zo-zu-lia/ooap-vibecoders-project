@@ -13,11 +13,15 @@
 ```
 
 Відкрийте **http://localhost:8080** і ввійдіть за допомогою тестових облікових даних із `.local/credentials.txt`.
+Для одночасної демонстрації ролей використовуйте різні акаунти. [Повторний вхід через Dex](./docs/LOCAL_DEVELOPMENT.md#session-revalidation) замінює попередній refresh token того самого користувача.
+
 Docker Compose запускає API, worker, PostgreSQL, приватне S3-сховище, ClamAV, Dex OIDC та reverse proxy з лімітами пам'яті.
 
 [Local development guide](./docs/LOCAL_DEVELOPMENT.md) описує запуск, ролі, тести, резервне копіювання, відновлення й моніторинг.
 
 ## Документація
+
+Презентація FileFlow — [PDF](./docs/FileFlow.pdf) · [PowerPoint із нотатками доповідача](./docs/FileFlow.pptx).
 
 [Специфікація FileFlow](./docs/FileFlow_SRS.md) описує можливості продукту, архітектуру та критерії приймання.
 
@@ -35,8 +39,8 @@ Docker Compose запускає API, worker, PostgreSQL, приватне S3-с�
 | Документ | Зміст |
 |---|---|
 | [Data model](./docs/FileFlow_SRS/07-data-model.md) | 16 основних сутностей, ER-діаграми, класифікація й retention, consensus, batching, streaming, consistency |
-| [Resiliency model](./docs/FileFlow_SRS/08-resiliency-model.md) | CID із 5 взаємодіями, RMA workbook із 15 сценаріями відмов, recovery та fault injection |
-| [Security model](./docs/FileFlow_SRS/09-security-model.md) | 2 потоки з межами довіри, STRIDE, 10 загроз із mitigation plan |
-| [Deployment model](./docs/FileFlow_SRS/10-deployment-model.md) | Інфраструктурні діаграми локального Compose і цільової VM, ресурси, мережа, release/rollback і backup |
-| [Analytics model](./docs/FileFlow_SRS/11-analytics-model.md) | 12 функціональних метрик із FR-зв'язками та 2 воронки |
-| [Monitoring & alerting model](./docs/FileFlow_SRS/12-monitoring-alerting-model.md) | 15 операційних метрик, 10 alert rules, пороги, відповідальні й mitigation |
+| [Resiliency model](./docs/FileFlow_SRS/08-resiliency-model.md) | CID з 11 взаємодіями, RMA з 33 сценаріями відмов, кількісне ранжування та перевірки відновлення |
+| [Security model](./docs/FileFlow_SRS/09-security-model.md) | 2 потоки, STRIDE за елементами DFD, 15 загроз із планом заходів та оцінкою ризику до і після контролів |
+| [Deployment model](./docs/FileFlow_SRS/10-deployment-model.md) | Локальний Compose, проєкт розгортання на AWS Lightsail, кошторис, резервування та перехід до Multi-AZ |
+| [Analytics model](./docs/FileFlow_SRS/11-analytics-model.md) | 15 продуктових метрик, зокрема WAU, MAU й повернення наступного тижня, дві воронки та фільтри за роллю, розміром і TTL |
+| [Monitoring & alerting model](./docs/FileFlow_SRS/12-monitoring-alerting-model.md) | 19 метрик у моделі, 14 типів сповіщень, TLS лише з HTTPS, [опційний webhook](./docs/LOCAL_DEVELOPMENT.md#optional-alert-webhook) та 3 інструкції реагування |

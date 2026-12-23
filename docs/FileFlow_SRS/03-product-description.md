@@ -76,7 +76,7 @@ flowchart LR
 | **FR-11** | Шукати файли за назвою серед дозволених метаданих. | Пошук за частиною назви не повертає файли, на які немає чинного права; вміст документів не індексується. |
 | **FR-12** | Підтримувати кошик і відновлення випадково видалених файлів. | `DELETE` переводить файл у стан `TRASHED`; протягом строку retention його можна повернути; під час `PURGING` повертається `409`. |
 | **FR-13** | Фіксувати критичні події в append-only журналі аудиту. | Вхід, upload, download-link, права, посилання, видалення й політики створюють записи з actor, action, result та `requestId`. |
-| **FR-14** | Дозволяти адміністратору змінювати квоти та строки retention. | Доступ до API політики має лише security admin; перевищення квоти блокує нове завершення завантаження. |
+| **FR-14** | Дозволяти адміністратору змінювати квоти та строки retention. | Власник читає політику свого простору. Адміністратор безпеки читає та змінює політики всіх просторів. API відхиляє старт завантаження, якщо бракує вільної квоти, і не дозволяє знизити її нижче суми використаних і зарезервованих байтів. |
 | **FR-15** | Забороняти остаточне видалення файлів під legal hold. | Для `legalHold=true` фоновий purge не видаляє об'єкти; зняття legal hold не скасовує інших умов retention. |
 
 ### 3.2. Нефункціональні вимоги
@@ -117,6 +117,7 @@ FileFlow використовує корпоративний IdP як джере
 3. У профілі HTTPS бекенд створює сесію в PostgreSQL та встановлює `__Host-fileflow_session` як `Secure; HttpOnly; SameSite=Lax` cookie з `Path=/` (без `Domain`). Локально через HTTP на loopback використовується `fileflow_session` без `Secure`. Для мутуючих JSON-запитів SPA передає додатковий `X-CSRF-Token`, отриманий через `GET /me`.
 4. Кожен запит перевіряє активну сесію та права на конкретний ресурс. `POST /logout` скасовує серверну сесію.
 5. Перед кожним запитом до API FileFlow перевіряє чинність сесії. Коли від останнього підтвердження особи минуло 240 секунд, наступний запит потребує повторної перевірки через IdP. Після вимкнення облікового запису в IdP чинна сесія може залишатися доступною до цієї перевірки.
+6. Локальний Dex під час нового входу того самого працівника в інший браузер замінює попередній refresh token для клієнта FileFlow. Коли Dex відхиляє старий токен, API відкликає відповідну сесію, очищає її токен і повертає `401`. Браузер показує сторінку входу. Нова сесія продовжує працювати. Якщо IdP тимчасово недоступний, API повертає `503` і зберігає сесію для наступної перевірки. [Обробка помилок](./05-error-handling.md#82-типи-помилок-та-поведінка).
 
 ### 4.2. Модель прав RBAC + ACL
 
@@ -124,14 +125,14 @@ FileFlow використовує корпоративний IdP як джере
 |---|---|---|---|---|
 | `VIEWER` | Так | Ні | Ні | Ні |
 | `EDITOR` | Так | Так | Ні | Ні |
-| `OWNER` | Так | Так | Так, у своєму просторі | Ні |
+| `OWNER` | Так | Так | Так, у своєму просторі | Читає політику свого простору. Доступу до аудиту немає. |
 | `SECURITY_ADMIN` | Лише за окремо виданим ACL | Лише за окремо виданим ACL | Керування безпековими параметрами | Так |
 
 Базові права на простір надаються через членство або корпоративну групу, а для файла можуть існувати персональні правила `VIEWER`/`EDITOR`. Коли одна особа має кілька джерел доступу, діє найбільш привілейована *дозволена* роль; видалення одного персонального правила **не скасовує** доступ, успадкований від групи чи простору. Незалежно від ACL, заблокований користувач і файл без статусу `CLEAN` не можуть одержати вміст.
 
-**Внутрішній share-link** — окремий обмежений грант на читання для конкретного `recipientUserId`, який має пройти корпоративний SSO. Токен посилання створюється криптографічно випадково, у БД зберігається лише його хеш, а у браузерному URL токен передається через fragment (`#...`) і далі у тілі `POST /share-links/resolve`. Зовнішні адресати не підтримуються.
+**Внутрішній share-link** — окремий обмежений грант на читання для конкретного `recipientUserId`, який має пройти корпоративний SSO. Токен посилання створюється криптографічно випадково, у `share_links` зберігається його хеш, а відповідь для ідемпотентного повтору зберігається зашифрованою в `idempotency_records`, а у браузерному URL токен передається через fragment (`#...`) і далі у тілі `POST /share-links/resolve`. Зовнішні адресати не підтримуються.
 
-**Важлива межа безпеки signed URL:** неможливо надійно відкликати вже виданий прямий URL до об'єкта простим видаленням ACL в БД. Тому URL для скачування має TTL **не більше 60 секунд**. Після відкликання ACL/посилання FileFlow більше не видає нових URL, але вже видані можуть працювати до завершення TTL. Цей компроміс зафіксовано в `NFR-10`.
+**Важлива межа безпеки signed URL:** неможливо надійно відкликати вже виданий прямий URL до об'єкта простим видаленням ACL в БД. Тому URL для скачування має TTL **не більше 60 секунд**. Після відкликання гранту API припиняє видачу URL за цим грантом. Незалежний прямий дозвіл або членство у просторі зберігає чинність. Раніше видані URL можуть працювати до завершення TTL. Цей компроміс зафіксовано в `NFR-10`.
 
 ## 6. Модель даних і UML
 
@@ -150,6 +151,12 @@ classDiagram
       +string name
       +int64 quotaBytes
       +int retentionDays
+    }
+    class Principal {
+      +UUID id
+      +string kind
+      +UUID userId
+      +string idpGroupKey
     }
     class Membership {
       +UUID workspaceId
@@ -170,13 +177,19 @@ classDiagram
     }
     class FileVersion {
       +int versionNo
+      +UUID objectId
+      +UUID uploadId
+      +string scanStatus
+    }
+    class StorageObject {
+      +UUID id
       +string objectKey
       +string sha256
-      +string scanStatus
+      +int64 sizeBytes
     }
     class UploadSession {
       +UUID id
-      +string status
+      +string state
       +int expectedVersionNo
     }
     class FilePermission {
@@ -185,43 +198,54 @@ classDiagram
     }
     class ShareLink {
       +UUID id
-      +string tokenHash
+      +string secretHash
+      +int ttlHours
       +UUID recipientUserId
       +datetime expiresAt
     }
     class AuditEvent {
       +UUID id
       +string action
+      +UUID workspaceId
+      +string effectKey
       +UUID requestId
     }
 
-    User "1" --> "0..*" Membership
+    User "0..1" --> "0..1" Principal
+    Principal "1" --> "0..*" Membership
     Workspace "1" --> "0..*" Membership
     Workspace "1" --> "0..*" Folder
     Folder "1" --> "0..*" File
-    File "1" --> "1..*" FileVersion
-    File "1" --> "0..*" UploadSession
+    File "1" --> "0..*" FileVersion
+    StorageObject "1" --> "0..*" FileVersion
+    UploadSession "0..1" --> "0..1" FileVersion
+    File "0..1" --> "0..*" UploadSession
     File "1" --> "0..*" FilePermission
     File "1" --> "0..*" ShareLink
-    User "1" --> "0..*" AuditEvent
+    User "0..1" --> "0..*" AuditEvent
 ```
 
 ### 6.2. Основні таблиці
 
+[Повна модель даних](./07-data-model.md) деталізує зв’язки, обмеження та службові таблиці [PostgreSQL](../../app/schema.sql).
+
 | Таблиця | Основні поля | Призначення / обмеження |
 |---|---|---|
 | `users` | `id`, `idp_subject`, `email`, `status` | Локальна проєкція працівника з IdP; паролів немає |
-| `sessions` | `id_hash`, `user_id`, `expires_at`, `revoked_at` | Серверні вебсесії; індекс і TTL |
-| `workspaces` | `id`, `name`, `quota_bytes`, `used_bytes`, `retention_days` | Простори й політики |
+| `sessions` | `id_hash`, `user_id`, `csrf_token`, `refresh_token_encrypted`, `identity_checked_at`, `last_seen_at`, `expires_at`, `revoked_at` | Серверні вебсесії; індекс і TTL |
+| `workspaces` | `id`, `name`, `quota_bytes`, `used_bytes`, `reserved_bytes`, `retention_days` | Простори й політики |
+| `principals` | `id`, `kind`, `user_id`, `idp_issuer`, `idp_group_key` | Працівник або група, яким надають роль |
+| `principal_members` | `group_principal_id`, `user_id`, `synced_at` | Членство працівника в групі IdP |
 | `memberships` | `workspace_id`, `principal_id`, `role` | Членство працівників/груп |
 | `folders` | `id`, `workspace_id`, `parent_id`, `name` | Папки; унікальність назви в межах батька, включно з коренем (`NULLS NOT DISTINCT` або окремий індекс) |
-| `files` | `id`, `folder_id`, `latest_version_no`, `deleted_at`, `purge_at`, `purge_state`, `legal_hold` | Логічний файл, стан кошика та остання зарезервована версія |
-| `file_versions` | `file_id`, `version_no`, `object_key`, `sha256`, `scan_status`, `size_bytes` | Незмінний вміст і результати перевірки, `UNIQUE(file_id, version_no)` |
+| `files` | `id`, `folder_id`, `latest_version_no`, `deleted_at`, `purge_at`, `purge_state`, `legal_hold` | Логічний файл, стан кошика та остання записана версія |
+| `file_versions` | `file_id`, `version_no`, `object_id`, `upload_id`, `scan_status` | Первинний ключ `(file_id, version_no)`. Відновлення створює версію з посиланням на наявний об’єкт. |
+| `storage_objects` | `id`, `workspace_id`, `object_key`, `sha256`, `size_bytes`, `state` | Метадані фізичного об’єкта в S3 |
 | `file_permissions` | `file_id`, `user_id`, `role` | Явні файлові правила доступу |
-| `share_links` | `id`, `file_id`, `recipient_user_id`, `secret_hash`, `expires_at`, `revoked_at` | Тимчасовий доступ лише для внутрішнього одержувача |
+| `share_links` | `id`, `file_id`, `recipient_user_id`, `secret_hash`, `ttl_hours`, `expires_at`, `revoked_at` | Тимчасовий доступ лише для внутрішнього одержувача |
 | `upload_sessions` | `id`, `file_id`, `expected_version_no`, `storage_upload_id`, `state`, `expires_at` | Стан multipart-завантаження |
-| `jobs` | `id`, `kind`, `payload`, `state`, `attempts`, `lease_until`, `next_run_at` | Надійна черга worker у PostgreSQL |
-| `idempotency_records` | `actor_id`, `key`, `request_hash`, `stored_response`, `expires_at` | Дедуплікація повторних команд протягом 24 год |
-| `audit_events` | `id`, `actor_id`, `action`, `target_id`, `result`, `request_id`, `created_at` | Append-only журнал дій |
+| `jobs` | `id`, `kind`, `target_id`, `upload_id`, `generation`, `state`, `attempts`, `lease_token`, `lease_until`, `next_run_at` | Надійна черга worker у PostgreSQL |
+| `idempotency_records` | `actor_id`, `operation`, `key`, `request_hash`, `response`, `response_encrypted`, `status`, `expires_at` | Дедуплікація повторних команд протягом 24 год |
+| `audit_events` | `id`, `actor_id`, `workspace_id`, `action`, `target_id`, `result`, `request_id`, `created_at`, `effect_key` | Журнал лише для додавання. Індекс `(workspace_id, created_at)` та унікальний `effect_key` |
 
 **Інваріанти даних:** номер версії монотонно зростає; `file_versions` не змінює вміст уже записаних версій; `latest_version_no` змінюється атомарно; повертати download-link дозволено лише до найновішої *придатної* `CLEAN` версії; квота враховує всі збережені версії та тимчасові резервування, перевіряється і резервується під блокуванням рядка workspace; фізично видаляти S3-об'єкт можна лише після перевірки всіх посилань на нього та `legal_hold=false`.
